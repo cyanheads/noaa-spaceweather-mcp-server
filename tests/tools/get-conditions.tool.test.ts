@@ -127,7 +127,7 @@ describe('getConditions', () => {
     expect(result.today.G.label).toBe('G2');
   });
 
-  it('falls back to defaults when Kp observation list is empty', async () => {
+  it('returns a null Kp headline when the observed feed is empty (#55)', async () => {
     const svc = {
       getNoaaScales: vi.fn().mockResolvedValue(makeScalesData()),
       getKpObserved: vi.fn().mockResolvedValue([]),
@@ -138,9 +138,54 @@ describe('getConditions', () => {
     const input = getConditions.input.parse({});
     const result = await getConditions.handler(input, ctx);
 
-    expect(result.currentKp).toBe(0);
-    expect(result.currentGScale).toBe(0);
-    expect(result.auroraLatitude).toBe('No significant aurora expected at mid-latitudes');
+    expect(result.currentKp).toBeNull();
+    expect(result.currentGScale).toBeNull();
+    expect(result.auroraLatitude).toBeNull();
+    expect(result.currentKpTimeTag).toBeNull();
+    expect(result.kpUnavailableBins).toEqual([]);
+    // The scale-built summary never reads Kp.
+    expect(result.summary).toBe('Quiet conditions — no significant storms active.');
+  });
+
+  it('formats the Kp headline with its bin, or as unavailable, and every gap (#55)', () => {
+    const base = getConditions.output.parse({
+      observedAt: '2026-06-04T15:00:00Z',
+      currentKp: 6,
+      currentGScale: 2,
+      auroraLatitude: 'Aurora possible to ~55° geomagnetic latitude',
+      currentKpTimeTag: '2026-06-04T09:00:00Z',
+      kpUnavailableBins: ['2026-06-04T12:00:00Z'],
+      yesterday: null,
+      today: {
+        G: { scale: 2, text: 'Moderate', label: 'G2' },
+        R: { scale: 0, text: '', label: 'R0' },
+        S: { scale: 0, text: '', label: 'S0' },
+      },
+      forecast: [],
+      summary: 'G2 moderate geomagnetic storm in progress.',
+      discussion: null,
+    });
+    const textFor = (result: typeof base) =>
+      (getConditions.format!(result)[0] as { text: string }).text;
+
+    const measured = textFor(base);
+    expect(measured).toContain(
+      '**Current Kp:** 6 (3-hour bin from 2026-06-04T09:00:00Z) | **G-scale:** 2 — Aurora possible to \\~55° geomagnetic latitude',
+    );
+    expect(measured).toContain('**Observed Kp bins without a value:** 2026-06-04T12:00:00Z');
+
+    const unavailable = textFor({
+      ...base,
+      currentKp: null,
+      currentGScale: null,
+      auroraLatitude: null,
+      currentKpTimeTag: null,
+      kpUnavailableBins: [],
+    });
+    expect(unavailable).toContain('**Current Kp:** unavailable\n');
+    expect(unavailable).not.toContain('**G-scale:**');
+    expect(unavailable).not.toContain('Aurora possible');
+    expect(unavailable).not.toContain('bins without a value');
   });
 
   it('formats output with all required sections', () => {
@@ -149,6 +194,8 @@ describe('getConditions', () => {
       currentKp: 3,
       currentGScale: 0,
       auroraLatitude: 'No significant aurora expected at mid-latitudes',
+      currentKpTimeTag: '2026-06-04T12:00:00Z',
+      kpUnavailableBins: [],
       yesterday: null,
       today: {
         G: { scale: 0, text: '', label: 'G0' },
@@ -180,13 +227,20 @@ describe('getConditions', () => {
     expect(text).not.toContain('Forecast Discussion');
   });
 
-  it('normalizes "none" and empty text to "—" in format output (issue #5)', () => {
+  it('renders an issued descriptor as written and only an absent one as "—" (#5, #61)', () => {
     const result = {
       observedAt: '2026-06-04T15:00:00Z',
       currentKp: 0,
       currentGScale: 0,
       auroraLatitude: 'No significant aurora expected at mid-latitudes',
-      yesterday: null,
+      currentKpTimeTag: '2026-06-04T12:00:00Z',
+      kpUnavailableBins: [],
+      yesterday: {
+        date: '2026-06-03',
+        G: { scale: 1, text: null, label: 'G1' }, // an issued level with no descriptor
+        R: { scale: 0, text: 'none', label: 'R0' },
+        S: { scale: 0, text: 'none', label: 'S0' },
+      },
       today: {
         G: { scale: 0, text: 'none', label: 'G0' }, // NOAA feed literal
         R: { scale: 0, text: '', label: 'R0' }, // empty string fallback
@@ -212,13 +266,59 @@ describe('getConditions', () => {
     };
     const blocks = getConditions.format!(result);
     const text = (blocks[0] as { text: string }).text;
-    // All scale-0 entries should render as "—", never "none" or "None"
-    expect(text).not.toContain('none');
-    expect(text).not.toContain('None');
-    expect(text).toMatch(/G0 \(scale 0\) —/);
+
+    expect(text).toContain('**Geomagnetic (G):** G0 (scale 0) none');
+    expect(text).toContain('**Radio Blackout (R):** R0 (scale 0) —');
+    expect(text).toContain('**Solar Radiation (S):** S0 (scale 0) None');
+    expect(text).toContain('**Geomagnetic (G):** G1 (scale 1) —');
+    expect(text).toContain('**Radio Blackout (R):** R0 (scale 0) none');
     // A forecast day with no level and no probability reads as unknown, not level 0.
-    expect(text).toContain('R: — | S: —');
+    expect(text).toContain('**2026-06-05:** G0 (scale 0) none | R: — | S: —');
   });
+
+  it.each([
+    ['none', 'R: R0 (scale 0) none · 5% R1–R2, 1% R3+', 'S: S0 (scale 0) none · 1% S1+'],
+    ['None', 'R: R0 (scale 0) None · 5% R1–R2, 1% R3+', 'S: S0 (scale 0) None · 1% S1+'],
+    ['', 'R: R0 (scale 0) · 5% R1–R2, 1% R3+', 'S: S0 (scale 0) · 1% S1+'],
+    [null, 'R: R0 (scale 0) · 5% R1–R2, 1% R3+', 'S: S0 (scale 0) · 1% S1+'],
+  ])(
+    'renders an issued forecast R/S descriptor %j as written, an absent one as nothing (#61)',
+    (descriptor, rCell, sCell) => {
+      const result = {
+        observedAt: '2026-06-04T15:00:00Z',
+        currentKp: 0,
+        currentGScale: 0,
+        auroraLatitude: 'No significant aurora expected at mid-latitudes',
+        currentKpTimeTag: '2026-06-04T12:00:00Z',
+        kpUnavailableBins: [],
+        yesterday: null,
+        today: {
+          G: { scale: 0, text: 'none', label: 'G0' },
+          R: { scale: 0, text: 'none', label: 'R0' },
+          S: { scale: 0, text: 'none', label: 'S0' },
+        },
+        forecast: [
+          {
+            date: '2026-06-05',
+            G: { scale: 0, text: 'none', label: 'G0' },
+            R: {
+              scale: 0,
+              text: descriptor,
+              label: 'R0',
+              minorProbPercent: 5,
+              majorProbPercent: 1,
+            },
+            S: { scale: 0, text: descriptor, label: 'S0', probPercent: 1 },
+          },
+        ],
+        summary: 'Quiet conditions — no significant storms active.',
+        discussion: null,
+      };
+      const text = (getConditions.format!(result)[0] as { text: string }).text;
+
+      expect(text).toContain(`**2026-06-05:** G0 (scale 0) none | ${rCell} | ${sCell}`);
+    },
+  );
 
   it('includes forecast storm in summary when current conditions are quiet (issue #2)', async () => {
     // Today is quiet, but G3 forecast for the next day
@@ -526,7 +626,8 @@ describe('getConditions yesterday (#34)', () => {
     expect(section).toContain('**SWPC date stamp:** 2026-06-03');
     expect(section).toContain('**Geomagnetic (G):** G2 (scale 2) moderate');
     expect(section).toContain('**Radio Blackout (R):** R1 (scale 1) minor');
-    expect(section).toContain('**Solar Radiation (S):** S0 (scale 0) —');
+    // SWPC's issued "none" descriptor renders as written (#61).
+    expect(section).toContain('**Solar Radiation (S):** S0 (scale 0) none');
   });
 
   it('never derives a time from the period TimeStamp, on either surface', async () => {
@@ -555,19 +656,63 @@ describe('getConditions yesterday (#34)', () => {
     expect(section).not.toMatch(/scale \d/);
   });
 
-  it.each(['G', 'R', 'S'] as const)(
-    'reports the maxima as unavailable when their %s level is missing, leaving latest levels intact',
-    async (category) => {
+  /** `makeYesterdayPeriod()`'s levels, as each surface carries them when issued. */
+  const ISSUED_MAXIMA = {
+    G: {
+      level: { scale: 2, text: 'moderate', label: 'G2' },
+      line: 'Geomagnetic (G):** G2 (scale 2) moderate',
+    },
+    R: {
+      level: { scale: 1, text: 'minor', label: 'R1' },
+      line: 'Radio Blackout (R):** R1 (scale 1) minor',
+    },
+    S: {
+      level: { scale: 0, text: 'none', label: 'S0' },
+      line: 'Solar Radiation (S):** S0 (scale 0) none',
+    },
+  } as const;
+
+  it.each([
+    ['G', 'Geomagnetic'],
+    ['R', 'Radio Blackout'],
+    ['S', 'Solar Radiation'],
+  ] as const)(
+    'reports the other maxima when only the %s level is unissued, leaving latest levels intact (#57)',
+    async (category, name) => {
       const period = makeYesterdayPeriod();
       period[category] = { ...period[category], scale: null, text: null };
 
-      const result = await runWith(period);
+      const result = getConditions.output.parse(await runWith(period));
+      const section = yesterdaySection((getConditions.format!(result)[0] as { text: string }).text);
 
-      expect(result.yesterday).toBeNull();
+      expect(result.yesterday?.date).toBe('2026-06-03');
+      expect(result.yesterday?.[category]).toEqual({ scale: null, text: null, label: null });
+      expect(section).toContain('**SWPC date stamp:** 2026-06-03');
+      expect(section).toContain(`**${name} (${category}):** Not issued`);
+      for (const other of (['G', 'R', 'S'] as const).filter((c) => c !== category)) {
+        expect(result.yesterday?.[other]).toEqual(ISSUED_MAXIMA[other].level);
+        expect(section).toContain(`**${ISSUED_MAXIMA[other].line}`);
+      }
       expect(result.today[category].scale).toBe(0);
       expect(result.forecast).toHaveLength(2);
     },
   );
+
+  it('reports unavailable maxima on both surfaces when no level in the period was issued (#57)', async () => {
+    const period = makeYesterdayPeriod();
+    for (const category of ['G', 'R', 'S'] as const) {
+      period[category] = { ...period[category], scale: null, text: null };
+    }
+
+    const result = await runWith(period);
+
+    expect(result.yesterday).toBeNull();
+    expect(getConditions.output.parse(result).yesterday).toBeNull();
+    const section = yesterdaySection((getConditions.format!(result)[0] as { text: string }).text);
+    expect(section).toContain('24-hour observed maxima are unavailable');
+    expect(section).not.toContain('Not issued');
+    expect(section).not.toContain('SWPC date stamp');
+  });
 });
 
 const DISCUSSION = {

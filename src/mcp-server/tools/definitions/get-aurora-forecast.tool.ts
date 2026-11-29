@@ -84,8 +84,12 @@ function lookupGridPoint(
  */
 const OVAL_OVERRIDE_PERCENT = 10;
 
-/** Kp reported where no NOAA storm level reaches — the top of the scale. */
-const UNREACHABLE_MIN_KP = 9;
+/**
+ * Kp reported beyond the typical G5 band — the top of the scale. NOAA gives 40°
+ * geomagnetic as where G5 aurora is typically seen, not a limit: aurora reached
+ * Puerto Rico, at 27° magnetic latitude, in May 2024.
+ */
+const BEYOND_G5_BAND_MIN_KP = 9;
 
 /**
  * How far away bright aurora can still be seen low on the horizon. SWPC's 30-minute
@@ -169,18 +173,19 @@ function overheadVerdict(
   lat: number,
 ): string {
   const geomText = geomLat.toFixed(1);
-  const minKp = band?.minKp ?? UNREACHABLE_MIN_KP;
+  const minKp = band?.minKp ?? BEYOND_G5_BAND_MIN_KP;
   const kpClause =
     band && band.minKp > 0
       ? ` Kp≥${band.minKp} (G${band.gScale}) needed at ${geomText}° geomagnetic.`
       : '';
-  // Below the G5 band's 40° edge no storm level reaches, so the ladder's
-  // "possible with Kp≥9" framing would mislead (#9) — unless the grid point
-  // itself reads high enough to be signal rather than model noise.
+  // Equatorward of the typical G5 band (about 40° geomagnetic) only an exceptional
+  // storm brings aurora, so the ladder's "possible with Kp≥9" framing would mislead
+  // (#9) — unless the grid point itself reads high enough to be signal rather than
+  // model noise.
   if (!band) {
     return pct >= OVAL_OVERRIDE_PERCENT
       ? `Aurora is normally not seen at ${geomText}° geomagnetic latitude, but the nearest grid point reads ${pct}% — an exceptional reading; only G5-class (Kp 9) storms push the oval this far equatorward.`
-      : `Aurora not visible at ${geomText}° geomagnetic latitude (${lat}° geographic) — even G5 extreme storms (Kp 9) do not reach below 40° geomagnetic latitude. Travel toward higher geomagnetic latitudes to see aurora.`;
+      : `Aurora not visible at ${geomText}° geomagnetic latitude (${lat}° geographic) — the nearest grid point reads ${pct}%, and this is outside the typical G5 (Kp 9) viewing band of about 40° geomagnetic latitude. Travel toward higher geomagnetic latitudes to see aurora.`;
   }
   if (pct >= 30) {
     return minKp === 0
@@ -236,16 +241,7 @@ function buildVerdict(opts: {
 
 export const getAuroraForecast = tool('noaa_spaceweather_get_aurora_forecast', {
   title: 'Get Aurora Forecast',
-  description:
-    'OVATION model aurora forecast for the next ~30–90 min: global grid of aurora probability ' +
-    'percentages by latitude/longitude (1° resolution). With optional coordinates, returns the local ' +
-    'aurora probability at the nearest grid point, the geomagnetic latitude those coordinates convert ' +
-    'to, the minimum Kp and G level needed for aurora at that geomagnetic latitude, the sun’s ' +
-    'elevation there at the forecast time (aurora is not visible in daylight), the strongest aurora ' +
-    'within 1000 km poleward (visible low on the horizon when bright), and a plain-language ' +
-    'go/no-go verdict. Without coordinates, returns only global metadata. ' +
-    'Data updates every ~5 minutes. Supply coordinates as geographic (WGS84); aurora bands are ' +
-    'geomagnetic, and the tool converts between them.',
+  description: `OVATION model aurora forecast for the next ~30–90 min: global grid of aurora probability percentages by latitude/longitude (1° resolution). With optional coordinates, returns the local aurora probability at the nearest grid point, the geomagnetic latitude those coordinates convert to, the minimum Kp and G level needed for aurora at that geomagnetic latitude, the sun’s elevation there at the forecast time (aurora is not visible in daylight), the strongest aurora within 1000 km poleward (visible low on the horizon when bright), and a plain-language go/no-go verdict. Without coordinates, returns only global metadata. Data updates every ~5 minutes. Supply coordinates as geographic (WGS84); aurora bands are geomagnetic, and the tool converts between them.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     latitude: z
@@ -285,13 +281,13 @@ export const getAuroraForecast = tool('noaa_spaceweather_get_aurora_forecast', {
         minKpRequired: z
           .number()
           .describe(
-            'Minimum Kp for aurora here: 4.67, 5.67, 6.67, 7.67, or 9; 0 inside the quiet-time oval (above 65°). Also 9 where no storm reaches (minGScale null).',
+            'Minimum Kp for aurora here: 4.67, 5.67, 6.67, 7.67, or 9; 0 in the quiet-time oval (above 65°). Also 9 beyond the typical G5 band (minGScale null).',
           ),
         minGScale: z
           .number()
           .nullable()
           .describe(
-            'G level for minKpRequired (1–5); 0 inside the quiet-time oval; null below 40° geomagnetic, where no storm reaches.',
+            'G level for minKpRequired (1–5); 0 in the quiet-time oval; null below 40° geomagnetic, beyond the typical G5 band.',
           ),
         sunElevationDeg: z
           .number()
@@ -340,7 +336,7 @@ export const getAuroraForecast = tool('noaa_spaceweather_get_aurora_forecast', {
     {
       reason: 'feed_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed returns 5xx or 429, times out, or answers with a body that is not parseable JSON. Retried for up to 45 seconds in total before failing.',
+      when: 'SWPC feed returns a 5xx other than 501 or a 429, times out, or answers with a body that is not parseable JSON. Retried for up to 45 seconds in total before failing.',
       retryable: true,
       thrownBy: 'service',
       recovery: 'Retry in 30–60 seconds; SWPC feeds occasionally lag during high-activity events.',
@@ -348,7 +344,7 @@ export const getAuroraForecast = tool('noaa_spaceweather_get_aurora_forecast', {
     {
       reason: 'feed_moved',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403), or a coordinate lookup finds no parseable Forecast Time in the feed. Fails in one attempt.',
+      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403), a 501, or a redirect the client cannot follow; or a coordinate lookup finds no parseable Forecast Time in the feed. Fails in one attempt.',
       retryable: false,
       recovery:
         'Retrying will not help — the SWPC feed path no longer resolves or no longer has the expected shape; the feed URL needs updating against SWPC current inventory.',
@@ -421,7 +417,7 @@ export const getAuroraForecast = tool('noaa_spaceweather_get_aurora_forecast', {
           gridLatitude: nearest.gridLat,
           gridLongitude: nearest.gridLon,
           auroraPercent: pct,
-          minKpRequired: band?.minKp ?? UNREACHABLE_MIN_KP,
+          minKpRequired: band?.minKp ?? BEYOND_G5_BAND_MIN_KP,
           minGScale: band?.gScale ?? null,
           sunElevationDeg: sunElevation,
           darkness,
@@ -460,7 +456,7 @@ export const getAuroraForecast = tool('noaa_spaceweather_get_aurora_forecast', {
       lines.push(`**Geomagnetic Latitude:** ${l.geomagneticLatitude}°`);
       lines.push(`**Aurora Probability:** ${l.auroraPercent}%`);
       lines.push(
-        `**Min Kp Required:** ${l.minKpRequired} (${l.minGScale === null ? 'not reachable by any storm level' : `G${l.minGScale}`})`,
+        `**Min Kp Required:** ${l.minKpRequired} (${l.minGScale === null ? 'beyond the typical G5 band' : `G${l.minGScale}`})`,
       );
       lines.push(`**Sun Elevation:** ${l.sunElevationDeg}° at forecast time (${l.darkness})`);
       lines.push(

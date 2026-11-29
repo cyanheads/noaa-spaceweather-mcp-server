@@ -3,8 +3,9 @@
  * @module tests/tools/get-aurora-forecast.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AuroraForecastData } from '@/services/space-weather/types.js';
 
@@ -130,9 +131,9 @@ describe('getAuroraForecast', () => {
   });
 
   it('returns "not visible" verdict at equatorial latitude where minKp=9 (regression #9)', async () => {
-    // At latitude 0 (equator), minKpForLatitude returns 9.
-    // Even a G5 extreme storm does not reach below ~40° geographic latitude.
-    // The verdict must not imply aurora is reachable.
+    // (0, 0) sits at 2.7° geomagnetic, past the band table's 40° G5 row, so
+    // minKpRequired is 9 — beyond the typical G5 band, not a level the scale assigns.
+    // The verdict must not imply a Kp≥9 storm brings aurora here.
     const equatorialGrid: AuroraForecastData = {
       meta: { observationTime: '2026-06-08T00:00:00Z', forecastTime: '2026-06-08T00:30:00Z' },
       grid: [
@@ -213,7 +214,7 @@ describe('getAuroraForecast', () => {
     expect(text).toContain('G3');
   });
 
-  it('renders the unreachable band in format() without naming a G level', () => {
+  it('renders a null minGScale in format() as beyond the typical G5 band', () => {
     const blocks = getAuroraForecast.format!({
       observationTime: '2026-06-08T09:00:00Z',
       forecastTime: '2026-06-08T09:30:00Z',
@@ -239,7 +240,8 @@ describe('getAuroraForecast', () => {
     });
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('2.71');
-    expect(text).toMatch(/not reachable|unreachable|—/);
+    expect(text).toContain('**Min Kp Required:** 9 (beyond the typical G5 band)');
+    expect(text).not.toContain('Gnull');
   });
 });
 
@@ -317,7 +319,7 @@ describe('getAuroraForecast geomagnetic latitude (#28)', () => {
     expect(l.minKpRequired).toBeGreaterThan(4);
   });
 
-  it('reports the unreachable band below 40° geomagnetic', async () => {
+  it('reports minKpRequired 9 and a null minGScale below 40° geomagnetic', async () => {
     const l = await lookup(0, 0);
     expect(Math.abs(l.geomagneticLatitude)).toBeLessThan(40);
     expect(l.minGScale).toBeNull();
@@ -408,7 +410,7 @@ describe('getAuroraForecast ladder output in full darkness', () => {
       0,
       8,
       '2026-06-08T00:30:00Z',
-      'Aurora not visible at 2.7° geomagnetic latitude (0° geographic) — even G5 extreme storms (Kp 9) do not reach below 40° geomagnetic latitude. Travel toward higher geomagnetic latitudes to see aurora.',
+      'Aurora not visible at 2.7° geomagnetic latitude (0° geographic) — the nearest grid point reads 8%, and this is outside the typical G5 (Kp 9) viewing band of about 40° geomagnetic latitude. Travel toward higher geomagnetic latitudes to see aurora.',
     ],
     [
       'below 40° geomagnetic, override',
@@ -965,5 +967,106 @@ describe('getAuroraForecast format() for the darkness and horizon fields', () =>
 
     expect(text).toMatch(/Horizon[^\n]*no grid cell/i);
     expect(text).not.toMatch(/Horizon[^\n]*0%/);
+  });
+});
+
+/**
+ * NOAA gives 40° geomagnetic as where G5 aurora is typically seen, not a limit: aurora
+ * reached Puerto Rico, at 27° magnetic latitude, in May 2024. Below the band the tool
+ * reports the low nowcast and places the location outside the typical G5 band, without
+ * claiming no storm can reach it (#54).
+ */
+describe('getAuroraForecast below the typical G5 band (#54)', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  /** A claim that no storm level can bring aurora below the band. */
+  const ABSOLUTE_LIMIT = /no storm|not reach|unreachable/i;
+
+  /** 02:00 local in San Juan (UTC−4): full dark. */
+  const SAN_JUAN_DARK = '2026-06-08T06:00:00Z';
+
+  it('reports the low nowcast at San Juan and places it outside the typical G5 band', async () => {
+    mockGetSpaceWeatherService.mockReturnValue({
+      getAuroraForecast: vi.fn().mockResolvedValue(gridOf(SAN_JUAN_DARK, [[18, -66, 0]])),
+    } as never);
+
+    const result = await runToolContract(getAuroraForecast, { latitude: 18.47, longitude: -66.11 });
+    const l = (
+      result.structuredContent as {
+        localLookup: NonNullable<
+          Awaited<ReturnType<typeof getAuroraForecast.handler>>['localLookup']
+        >;
+      }
+    ).localLookup;
+    const verdict =
+      'Aurora not visible at 27.6° geomagnetic latitude (18.47° geographic) — the nearest grid point reads 0%, and this is outside the typical G5 (Kp 9) viewing band of about 40° geomagnetic latitude. Travel toward higher geomagnetic latitudes to see aurora.';
+
+    expect(result.isError).toBeFalsy();
+    expect(l.darkness).toBe('dark');
+    expect(l.geomagneticLatitude).toBe(27.61);
+    expect(l.auroraPercent).toBe(0);
+    expect(l.minKpRequired).toBe(9);
+    expect(l.minGScale).toBeNull();
+    expect(l.verdict).toBe(verdict);
+
+    const text = (result.content?.[0] as { text?: string } | undefined)?.text ?? '';
+    expect(text).toContain('**Min Kp Required:** 9 (beyond the typical G5 band)');
+    expect(text).toContain(`**Verdict:** ${verdict}`);
+  });
+
+  it('states no absolute 40° limit in any below-band verdict, format() line, or description', async () => {
+    const verdicts: string[] = [];
+    for (const cells of [
+      [[0, 0, 0]],
+      [[0, 0, 8]],
+      [[0, 0, 10]],
+      [
+        [0, 0, 0],
+        [4, 1, 22],
+      ],
+    ] as [number, number, number][][]) {
+      const l = await localLookupFor(gridOf('2026-06-08T00:30:00Z', cells), 0, 0);
+      expect(l.minGScale).toBeNull();
+      verdicts.push(l.verdict);
+    }
+    const formatted = getAuroraForecast.format!({
+      observationTime: SAN_JUAN_DARK,
+      forecastTime: SAN_JUAN_DARK,
+      localLookup: {
+        requestedLatitude: 18.47,
+        requestedLongitude: -66.11,
+        geomagneticLatitude: 27.61,
+        gridLatitude: 18,
+        gridLongitude: -66,
+        auroraPercent: 0,
+        minKpRequired: 9,
+        minGScale: null,
+        sunElevationDeg: -40,
+        darkness: 'dark',
+        horizonMaxPercent: null,
+        horizonMaxLatitude: null,
+        horizonDistanceKm: null,
+        verdict: verdicts[0]!,
+      },
+      gridPointCount: 1,
+      topAuroraPercent: 0,
+      topAuroraRegion: 'Unknown',
+    });
+
+    for (const verdict of verdicts) expect(verdict).not.toMatch(ABSOLUTE_LIMIT);
+    expect((formatted[0] as { text: string }).text).not.toMatch(ABSOLUTE_LIMIT);
+    expect(JSON.stringify(z.toJSONSchema(getAuroraForecast.output))).not.toMatch(ABSOLUTE_LIMIT);
+    expect(getAuroraForecast.description).not.toMatch(ABSOLUTE_LIMIT);
+  });
+
+  it('closes the minKpRequired and minGScale descriptions on the typical G5 band', () => {
+    const lookup = getAuroraForecast.output.shape.localLookup.unwrap();
+    const minKpEnding = 'Also 9 beyond the typical G5 band (minGScale null).';
+    const minGEnding = 'null below 40° geomagnetic, beyond the typical G5 band.';
+
+    expect(lookup.shape.minKpRequired.description?.slice(-minKpEnding.length)).toBe(minKpEnding);
+    expect(lookup.shape.minGScale.description?.slice(-minGEnding.length)).toBe(minGEnding);
   });
 });

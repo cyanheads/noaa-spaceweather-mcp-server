@@ -7,6 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getSpaceWeatherService } from '@/services/space-weather/space-weather-service.js';
+import type { FlareRegionAttribution, FlareSourceRegion } from '@/services/space-weather/types.js';
 
 /**
  * The A-class decade — the lowest SWPC names, and the fallback for a reading that
@@ -103,6 +104,50 @@ function describePeak(f: {
   return `**${escapeMarkdownInline(f.maxClass ?? 'Unrecorded class')}** peaked ${escapeMarkdownInline(f.maxTime ?? 'at an unrecorded time')}${flux}`;
 }
 
+/** The two fields a flare row gains from its edited-events attribution. */
+function sourceRegionFields(source: FlareSourceRegion) {
+  return {
+    sourceRegion: source.status === 'assigned' ? source.region : null,
+    sourceRegionStatus: source.status,
+  };
+}
+
+/**
+ * The segment closing a flare event's rendered line: the region as the region headings
+ * write it (`AR4584`), or what SWPC's edited record says instead. Empty when the row
+ * carries no attribution — not requested, or the edited-events feed was unavailable.
+ */
+function describeSourceRegion(f: {
+  sourceRegion?: number | null | undefined;
+  sourceRegionStatus?: FlareSourceRegion['status'] | undefined;
+}): string {
+  switch (f.sourceRegionStatus) {
+    case undefined:
+      return '';
+    case 'assigned':
+      return ` | Region: AR${f.sourceRegion}`;
+    case 'unassigned':
+      return ' | Region: none credited yet';
+    case 'not_yet_edited':
+      return ' | Region: not yet edited';
+  }
+}
+
+/**
+ * Notice text for an edited-events feed that could not attribute this call's flares, by
+ * the declared reason — the same retry split as the tool's `feed_unavailable` /
+ * `feed_moved` contract entries.
+ */
+const SOURCE_REGION_UNAVAILABLE: Record<
+  Extract<FlareRegionAttribution, { status: 'unavailable' }>['reason'],
+  string
+> = {
+  feed_unavailable:
+    "Source-region attribution is unavailable: SWPC's edited-events feed failed or timed out, so flare events carry no sourceRegion or sourceRegionStatus. Retry in 30–60 seconds.",
+  feed_moved:
+    "Source-region attribution is unavailable: SWPC's edited-events feed no longer answers at its path or in its documented shape, so flare events carry no sourceRegion or sourceRegionStatus. Retrying will not help.",
+};
+
 /**
  * Format X-ray flux for display: 2 significant digits in scientific notation, e.g.
  * "1.4e-6 W/m²". Raw GOES values carry ~16 digits of IEEE-754 noise, which is what
@@ -131,6 +176,21 @@ function classifySScale(fluxPfu: number): number {
   if (fluxPfu >= 100) return 2;
   if (fluxPfu >= 10) return 1;
   return 0;
+}
+
+/** S-scale descriptor by level, 0–5. */
+const S_SCALE_DESCRIPTORS = [
+  'No radiation storm',
+  'S1 minor radiation storm',
+  'S2 moderate radiation storm',
+  'S3 strong radiation storm',
+  'S4 severe radiation storm',
+  'S5 extreme radiation storm',
+];
+
+/** A forecast probability for display: "55%", a published 0 as "0%", a missing one as "unavailable". */
+function formatChance(percent: number | null): string {
+  return percent === null ? 'unavailable' : `${percent}%`;
 }
 
 const XraySchema = z
@@ -174,6 +234,19 @@ const FlareSchema = z
       .nullable()
       .describe('R level (0–5) the peak flux implies; 0 is below R1, null with no recorded peak.'),
     satellite: z.number().describe('GOES satellite number.'),
+    sourceRegion: z
+      .number()
+      .nullable()
+      .optional()
+      .describe(
+        'NOAA region SWPC credited, as in activeRegions[].region; null unless sourceRegionStatus is "assigned".',
+      ),
+    sourceRegionStatus: z
+      .enum(['assigned', 'unassigned', 'not_yet_edited'])
+      .optional()
+      .describe(
+        'Only with include_source_region: "unassigned" means the edited record names no region yet (SWPC may credit one later, most often for recent flares); "not_yet_edited" means no edited record yet (SWPC lags hours).',
+      ),
   })
   .describe('One GOES X-ray flare event.');
 
@@ -215,16 +288,20 @@ const SolarRegionSchema = z
       .describe('X-class flares SWPC credited to this region on observedDate.'),
     cFlareProbability: z
       .number()
-      .describe('C-class flare chance (%) for the UTC day after observedDate.'),
+      .nullable()
+      .describe('C-class flare chance (%) for the UTC day after observedDate; null when missing.'),
     mFlareProbability: z
       .number()
-      .describe('M-class flare chance (%) for the UTC day after observedDate.'),
+      .nullable()
+      .describe('M-class flare chance (%) for the UTC day after observedDate; null when missing.'),
     xFlareProbability: z
       .number()
-      .describe('X-class flare chance (%) for the UTC day after observedDate.'),
+      .nullable()
+      .describe('X-class flare chance (%) for the UTC day after observedDate; null when missing.'),
     protonProbability: z
       .number()
-      .describe('Proton event chance (%) for the UTC day after observedDate.'),
+      .nullable()
+      .describe('Proton event chance (%) for the UTC day after observedDate; null when missing.'),
     observedDate: z
       .string()
       .describe('UTC observation date: the flare counts cover it, the probabilities the next day.'),
@@ -234,14 +311,29 @@ const SolarRegionSchema = z
 const ProbsSchema = z
   .object({
     date: z.string().describe('Forecast date.'),
-    cClass1Day: z.number().describe('Deprecated: use cClassProbability (same value).'),
-    cClassProbability: z.number().describe('C-class flare chance (%) for this date.'),
-    mClass1Day: z.number().describe('Deprecated: use mClassProbability (same value).'),
-    mClassProbability: z.number().describe('M-class flare chance (%) for this date.'),
-    xClass1Day: z.number().describe('Deprecated: use xClassProbability (same value).'),
-    xClassProbability: z.number().describe('X-class flare chance (%) for this date.'),
-    protons1Day: z.number().describe('Deprecated: use protonEventProbability (same value).'),
-    protonEventProbability: z.number().describe('≥10 MeV proton event chance (%) for this date.'),
+    cClass1Day: z.number().nullable().describe('Deprecated: use cClassProbability (same value).'),
+    cClassProbability: z
+      .number()
+      .nullable()
+      .describe('C-class flare chance (%) for this date; null when missing.'),
+    mClass1Day: z.number().nullable().describe('Deprecated: use mClassProbability (same value).'),
+    mClassProbability: z
+      .number()
+      .nullable()
+      .describe('M-class flare chance (%) for this date; null when missing.'),
+    xClass1Day: z.number().nullable().describe('Deprecated: use xClassProbability (same value).'),
+    xClassProbability: z
+      .number()
+      .nullable()
+      .describe('X-class flare chance (%) for this date; null when missing.'),
+    protons1Day: z
+      .number()
+      .nullable()
+      .describe('Deprecated: use protonEventProbability (same value).'),
+    protonEventProbability: z
+      .number()
+      .nullable()
+      .describe('≥10 MeV proton event chance (%) for this date; null when missing.'),
   })
   .describe('Flare probabilities for one day.');
 
@@ -256,15 +348,7 @@ const ProtonSchema = z
 
 export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
   title: 'Get Solar Activity',
-  description:
-    'Solar flare and radiation storm picture: discrete flare events from the past week with peak class ' +
-    'and R-scale level, recent GOES X-ray flux with flare-class labels (A/B/C/M/X) and class magnitude, ' +
-    'the daily F10.7 cm solar radio flux, 3-day flare-class probabilities (C/M/X), active solar regions ' +
-    'with per-region flare probabilities, and GOES integral proton flux at ≥10 MeV with NOAA S-scale. ' +
-    'For operators tracking HF radio blackout (R-scale, driven by X-ray) and radiation storm risk ' +
-    '(S-scale, driven by protons). Each active region carries the C/M/X flare counts SWPC attributed ' +
-    'to it that UTC day, which identify the region driving current activity — the flare events ' +
-    'themselves carry no region.',
+  description: `Solar flare and radiation storm picture: discrete flare events from the past week with peak class and R-scale level, recent GOES X-ray flux with flare-class labels (A/B/C/M/X) and class magnitude, the daily F10.7 cm solar radio flux, 3-day flare-class probabilities (C/M/X), active solar regions with per-region flare probabilities, and GOES integral proton flux at ≥10 MeV with NOAA S-scale. For operators tracking HF radio blackout (R-scale, driven by X-ray) and radiation storm risk (S-scale, driven by protons). Each active region carries the C/M/X flare counts SWPC attributed to it that UTC day, which identify the region driving current activity; set include_source_region to tag each flare event, B-class included, with the region SWPC's edited events credit it to.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     include_regions: z
@@ -280,16 +364,17 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
       .max(168)
       .default(24)
       .describe(
-        'How far back to report discrete flare events, in hours before now, filtered on each ' +
-          'flare’s onset time (1–168, default 24). The feed keeps a rolling 7 days, so 168 returns ' +
-          'everything it carries. When the window comes back empty, the response names the newest ' +
-          'flare the feed holds.',
+        `How far back to report discrete flare events, in hours before now, filtered on each flare’s onset time (1–168, default 24). The feed keeps a rolling 7 days, so 168 returns everything it carries. When the window comes back empty, the response names the newest flare the feed holds.`,
+      ),
+    include_source_region: z
+      .boolean()
+      .default(false)
+      .describe(
+        `Tag each flare event with the NOAA region SWPC's edited events credit it to (default false). Adds one ~550 KB feed read; when that feed fails, the tags are omitted and a notice says why.`,
       ),
   }),
   output: z.object({
-    latestXray: XraySchema.nullable().describe(
-      'Newest X-ray reading; null when the feed is empty.',
-    ),
+    latestXray: XraySchema.nullable().describe('Newest X-ray reading with a flux; null when none.'),
     recentXray: z.array(XraySchema).describe('X-ray readings from the past hour, oldest first.'),
     recentFlares: z
       .array(FlareSchema)
@@ -299,10 +384,16 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     ),
     probabilities: z.array(ProbsSchema).describe('3-day flare probability forecast.'),
     latestProton: ProtonSchema.nullable().describe(
-      'Newest ≥10 MeV proton reading; null when the feed is empty.',
+      'Newest ≥10 MeV proton reading with a flux; null when none.',
     ),
-    sScale: z.number().describe('Current S level (0–5) from latestProton; 0 without a reading.'),
-    sScaleText: z.string().describe('S level descriptor, e.g. "S2 moderate radiation storm".'),
+    sScale: z
+      .number()
+      .nullable()
+      .describe('Current S level (0–5) from latestProton; null without it.'),
+    sScaleText: z
+      .string()
+      .nullable()
+      .describe('S level descriptor, e.g. "S2 moderate radiation storm"; null with sScale.'),
     activeRegions: z
       .array(SolarRegionSchema)
       .describe('Active regions; empty when include_regions=false or none are active.'),
@@ -314,7 +405,7 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
       .string()
       .optional()
       .describe(
-        'Set when no flare began in the flare_hours window: names the newest flare in the feed, or says the feed has none.',
+        'Set when no flare began in the flare_hours window (names the newest flare in the feed, or says it has none), or when source regions were requested but unavailable.',
       ),
   },
 
@@ -326,7 +417,7 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     {
       reason: 'feed_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed returns 5xx or 429, times out, or answers with a body that is not parseable JSON. Retried for up to 45 seconds in total before failing.',
+      when: 'SWPC feed returns a 5xx other than 501 or a 429, times out, or answers with a body that is not parseable JSON. Retried for up to 45 seconds in total before failing.',
       retryable: true,
       thrownBy: 'service',
       recovery: 'Retry in 30–60 seconds; SWPC feeds occasionally lag during high-activity events.',
@@ -334,7 +425,7 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     {
       reason: 'feed_moved',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403). Fails in one attempt.',
+      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403), a 501, or a redirect the client cannot follow. Fails in one attempt.',
       retryable: false,
       thrownBy: 'service',
       recovery:
@@ -346,19 +437,25 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     ctx.log.info('Fetching solar activity', {
       include_regions: input.include_regions,
       flare_hours: input.flare_hours,
+      include_source_region: input.include_source_region,
     });
     const svc = getSpaceWeatherService();
 
     // Every composed feed is required: a Promise.allSettled with per-feed nulls would
     // make a null f107 ambiguous between "feed down" and "no data", so any feed
-    // failure fails the call with its declared reason instead.
-    const [xray, flares, f107, probs, protons, regions] = await Promise.all([
+    // failure fails the call with its declared reason instead. The opt-in edited-events
+    // lookup is the exception: it rejects only on caller cancellation and reports any
+    // other failure as `unavailable`, which omits the region fields and adds a notice.
+    // It runs in this Promise.all so its retry ladder overlaps the six feeds' instead
+    // of adding a second 45 s budget after them.
+    const [xray, flares, f107, probs, protons, regions, sourceRegions] = await Promise.all([
       svc.getXrayFlux(ctx),
       svc.getXrayFlares(ctx),
       svc.getF107(ctx),
       svc.getSolarProbabilities(ctx),
       svc.getProtonFlux(ctx),
       input.include_regions ? svc.getSolarRegions(ctx) : Promise.resolve(null),
+      input.include_source_region ? svc.getFlareSourceRegions(ctx) : Promise.resolve(null),
     ]);
 
     /** One X-ray reading, with the class letter and the class-with-magnitude. */
@@ -372,16 +469,17 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     });
 
     // Latest X-ray
-    const latestXrayRaw = xray.length > 0 ? xray[xray.length - 1] : null;
+    const latestXrayRaw = xray.at(-1);
     const latestXray = latestXrayRaw ? toXrayReading(latestXrayRaw) : null;
 
-    // Recent X-ray — last hour. Compare epochs, not raw ISO strings: X-ray
-    // timeTags carry no fractional seconds while toISOString() always emits
-    // .mmm, so lexicographic >= disagrees with true chronology at the window
-    // boundary (same class of bug already fixed in get-alerts, #6).
-    const hourCutoff = new Date();
-    hourCutoff.setHours(hourCutoff.getHours() - 1);
-    const hourCutoffMs = hourCutoff.getTime();
+    // Recent X-ray — last hour. This window and the flare window below are elapsed
+    // time from one clock read: local-calendar hours (setHours) give a 0- or 2-hour
+    // window across a DST transition in the server's zone. Compare epochs, not raw
+    // ISO strings: X-ray timeTags carry no fractional seconds while toISOString()
+    // always emits .mmm, so lexicographic >= disagrees with true chronology at the
+    // window boundary (#6).
+    const nowMs = Date.now();
+    const hourCutoffMs = nowMs - 3_600_000;
     const recentXray = xray
       .filter((r) => new Date(r.timeTag).getTime() >= hourCutoffMs)
       .map(toXrayReading);
@@ -390,7 +488,7 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     // same reason as the X-ray slice above: the cutoff carries milliseconds and the
     // feed's onset times do not, so a lexicographic compare disagrees with
     // chronology at the boundary.
-    const flareCutoffMs = Date.now() - input.flare_hours * 3_600_000;
+    const flareCutoffMs = nowMs - input.flare_hours * 3_600_000;
     const recentFlares = flares
       .filter((f) => new Date(f.beginTime).getTime() >= flareCutoffMs)
       .map((f) => ({
@@ -403,9 +501,12 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
         peakFluxWm2: f.peakFluxWm2,
         rScale: f.peakFluxWm2 === null ? null : fluxToRScale(f.peakFluxWm2),
         satellite: f.satellite,
+        ...(sourceRegions?.status === 'available'
+          ? sourceRegionFields(sourceRegions.regionOf(f))
+          : {}),
       }));
 
-    // One call — the notice field is last-wins, so a second would clobber the first.
+    const notices: string[] = [];
     if (recentFlares.length === 0) {
       // The service orders the series oldest-first, so the last element is the newest.
       const newest = flares.at(-1);
@@ -414,35 +515,33 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
         : newest.maxClass === null
           ? `began at ${newest.beginTime} as ${newest.beginClass}, with no recorded peak`
           : `is ${newest.maxClass}, which began at ${newest.beginTime}`;
-      ctx.enrich.notice(
+      notices.push(
         newestText
           ? `No flare events began in the requested ${input.flare_hours}-hour window; the newest flare the feed carries ${newestText}.`
           : 'The feed returned no flare events.',
       );
     }
+    if (sourceRegions?.status === 'unavailable') {
+      notices.push(SOURCE_REGION_UNAVAILABLE[sourceRegions.reason]);
+    }
+    // One call — the notice field is last-wins, so a second would clobber the first.
+    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
-    // Latest proton / S-scale
-    const latestProtonRaw = protons.length > 0 ? protons[protons.length - 1] : null;
-    const sScale = latestProtonRaw ? classifySScale(latestProtonRaw.fluxPfu) : 0;
-    const sScaleDescriptors = [
-      'No radiation storm',
-      'S1 minor radiation storm',
-      'S2 moderate radiation storm',
-      'S3 strong radiation storm',
-      'S4 severe radiation storm',
-      'S5 extreme radiation storm',
-    ];
-    const sScaleText = sScaleDescriptors[sScale] ?? 'Unknown';
-
+    // Latest proton / S-scale. The service keeps only readings with a finite flux, so
+    // the last one is the newest measurement. Without one there is no S level to
+    // report: S0 is a measured "no radiation storm", not the absence of a reading.
+    const latestProtonRaw = protons.at(-1);
     const latestProton = latestProtonRaw
       ? {
           timeTag: latestProtonRaw.timeTag,
-          // S-scale is classified from the raw value above; round only for display.
+          // S-scale is classified from the raw value; round only for display.
           fluxPfu: roundProtonFlux(latestProtonRaw.fluxPfu),
-          sScale,
+          sScale: classifySScale(latestProtonRaw.fluxPfu),
           energy: latestProtonRaw.energy,
         }
       : null;
+    const sScale = latestProton?.sScale ?? null;
+    const sScaleText = sScale === null ? null : (S_SCALE_DESCRIPTORS[sScale] ?? 'Unknown');
 
     return {
       latestXray,
@@ -495,7 +594,11 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
   format: (result) => {
     const lines: string[] = [];
     lines.push(`## Solar Activity — ${result.fetchedAt}`);
-    lines.push(`**Radiation Storm:** ${result.sScaleText} (S-scale ${result.sScale})`);
+    lines.push(
+      result.sScale === null || result.sScaleText === null
+        ? '**Radiation Storm:** Unavailable (no ≥10 MeV proton reading)'
+        : `**Radiation Storm:** ${result.sScaleText} (S-scale ${result.sScale})`,
+    );
 
     if (result.latestXray) {
       const x = result.latestXray;
@@ -519,7 +622,7 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
       lines.push('### Flare Events');
       for (const f of result.recentFlares) {
         lines.push(
-          `- ${describePeak(f)} | began ${escapeMarkdownInline(f.beginTime)} as ${escapeMarkdownInline(f.beginClass)} | decayed ${escapeMarkdownInline(f.endTime ?? 'in progress')} to ${escapeMarkdownInline(f.endClass ?? 'in progress')} | GOES-${f.satellite}`,
+          `- ${describePeak(f)} | began ${escapeMarkdownInline(f.beginTime)} as ${escapeMarkdownInline(f.beginClass)} | decayed ${escapeMarkdownInline(f.endTime ?? 'in progress')} to ${escapeMarkdownInline(f.endClass ?? 'in progress')} | GOES-${f.satellite}${describeSourceRegion(f)}`,
         );
       }
     }
@@ -545,11 +648,12 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
       lines.push('### Flare Probabilities (3-day forecast)');
       for (const p of result.probabilities) {
         lines.push(
-          `**${escapeMarkdownInline(p.date)}:** C=${p.cClassProbability}% | M=${p.mClassProbability}% | X=${p.xClassProbability}% | Proton=${p.protonEventProbability}%`,
+          `**${escapeMarkdownInline(p.date)}:** C=${formatChance(p.cClassProbability)} | M=${formatChance(p.mClassProbability)} | X=${formatChance(p.xClassProbability)} | Proton=${formatChance(p.protonEventProbability)}`,
         );
         // The deprecated *1Day fields repeat their date-neutral aliases, so the line
         // above already renders their values. One is rendered on its own only if it
-        // ever disagrees with its alias, keeping every distinct value in content[].
+        // ever disagrees with its alias, keeping every distinct value in content[]; a
+        // null pair agrees.
         const divergent = (
           [
             ['cClass1Day', p.cClass1Day, p.cClassProbability],
@@ -559,7 +663,7 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
           ] as const
         )
           .filter(([, deprecated, alias]) => deprecated !== alias)
-          .map(([name, deprecated]) => `${name}=${deprecated}%`);
+          .map(([name, deprecated]) => `${name}=${formatChance(deprecated)}`);
         if (divergent.length > 0) lines.push(`  (deprecated, differs: ${divergent.join(' ')})`);
       }
     }
@@ -582,7 +686,7 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
           `  Flares on ${escapeMarkdownInline(r.observedDate)}: C=${r.cFlareCount} M=${r.mFlareCount} X=${r.xFlareCount}`,
         );
         lines.push(
-          `  Flare probability, following day: C=${r.cFlareProbability}% M=${r.mFlareProbability}% X=${r.xFlareProbability}% Proton=${r.protonProbability}%`,
+          `  Flare probability, following day: C=${formatChance(r.cFlareProbability)} M=${formatChance(r.mFlareProbability)} X=${formatChance(r.xFlareProbability)} Proton=${formatChance(r.protonProbability)}`,
         );
       }
     }

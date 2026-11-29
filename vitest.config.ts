@@ -10,6 +10,14 @@
 import coreConfig from '@cyanheads/mcp-ts-core/vitest.config';
 import { defineConfig, mergeConfig } from 'vitest/config';
 
+/**
+ * Every test runs in a DST-observing zone, so local-calendar date math in `src/`
+ * fails here instead of passing on a UTC host. Set before any worker starts: a
+ * worker takes its zone from the process at startup, and `vi.stubEnv('TZ')` does
+ * not change a Bun `threads` worker's zone.
+ */
+process.env.TZ = 'America/Los_Angeles';
+
 const alias = { '@/': new URL('./src/', import.meta.url).pathname };
 
 export default mergeConfig(

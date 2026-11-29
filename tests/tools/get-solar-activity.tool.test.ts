@@ -242,7 +242,9 @@ describe('getSolarActivity', () => {
 
     expect(result.latestXray).toBeNull();
     expect(result.latestProton).toBeNull();
-    expect(result.sScale).toBe(0);
+    // No reading means no S level, never a reported S0 (#56).
+    expect(result.sScale).toBeNull();
+    expect(result.sScaleText).toBeNull();
     expect(result.recentXray).toHaveLength(0);
   });
 
@@ -826,10 +828,6 @@ describe('getSolarActivity flare with no recorded peak (#45)', () => {
     vi.useRealTimers();
   });
 
-  function textOf(result: Awaited<ReturnType<typeof runToolContract>>): string {
-    return (result.content?.[0] as { text?: string } | undefined)?.text ?? '';
-  }
-
   it('answers a window that covers a peakless flare, with its peak fields null', async () => {
     vi.setSystemTime(new Date('2026-09-29T14:00:00Z'));
     useSvc({
@@ -843,7 +841,7 @@ describe('getSolarActivity flare with no recorded peak (#45)', () => {
 
     const result = await runToolContract(getSolarActivity, { flare_hours: 168 });
 
-    expect(result.isError, textOf(result)).toBeFalsy();
+    expect(result.isError, contentText(result)).toBeFalsy();
     const { recentFlares } = result.structuredContent as {
       recentFlares: Record<string, unknown>[];
     };
@@ -869,7 +867,7 @@ describe('getSolarActivity flare with no recorded peak (#45)', () => {
 
     const result = await runToolContract(getSolarActivity, { flare_hours: 24 });
 
-    expect(result.isError, textOf(result)).toBeFalsy();
+    expect(result.isError, contentText(result)).toBeFalsy();
     const structured = result.structuredContent as {
       recentFlares: { rScale: number | null }[];
       notice?: string;
@@ -877,7 +875,7 @@ describe('getSolarActivity flare with no recorded peak (#45)', () => {
     expect(structured.recentFlares).toHaveLength(1);
     expect(structured.recentFlares[0]!.rScale).toBeNull();
     expect(structured.notice).toBeUndefined();
-    expect(textOf(result)).toContain(PEAKLESS_LINE);
+    expect(contentText(result)).toContain(PEAKLESS_LINE);
   });
 
   it('renders a peakless flare without a literal null or a bare R level', () => {
@@ -1061,5 +1059,672 @@ describe('getSolarActivity per-region flare counts, area, and first-seen time (#
     );
     expect(skipped.activeRegions).toEqual([]);
     expect(svc.getSolarRegions).not.toHaveBeenCalled();
+  });
+});
+
+/** The `CallToolResult` a client receives — the MCP SDK type, via the runner's own return. */
+type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
+
+/** The `content[]` text of an assembled `CallToolResult`. */
+function contentText(result: ToolResult): string {
+  return (result.content?.[0] as { text?: string } | undefined)?.text ?? '';
+}
+
+/** Every forecast probability of one day, under both names, unpublished. */
+const UNPUBLISHED_PROBABILITIES = {
+  cClass1Day: null,
+  cClassProbability: null,
+  mClass1Day: null,
+  mClassProbability: null,
+  xClass1Day: null,
+  xClassProbability: null,
+  protons1Day: null,
+  protonEventProbability: null,
+};
+
+/**
+ * A missing upstream value is reported as missing, never as a 0 that reads as a
+ * measurement or a forecaster's assessment (#56). Each case runs through
+ * `runToolContract`, so the output schema parses the nulls and both surfaces are read.
+ */
+describe('getSolarActivity with missing proton and probability values (#56)', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  it('reports no S level, rather than S0, when no ≥10 MeV reading exists', async () => {
+    useSvc({ getProtonFlux: vi.fn().mockResolvedValue([]) });
+
+    const result = await runToolContract(getSolarActivity, {});
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      latestProton: null,
+      sScale: null,
+      sScaleText: null,
+    });
+    const text = contentText(result);
+    expect(text).toContain('**Radiation Storm:** Unavailable (no ≥10 MeV proton reading)');
+    expect(text).not.toContain('No radiation storm');
+    expect(text).not.toContain('S-scale');
+  });
+
+  it('still reports a real S0 for a reading below the S1 threshold', async () => {
+    useSvc({ getProtonFlux: vi.fn().mockResolvedValue([makeProtonReading(0.27)]) });
+
+    const result = await runToolContract(getSolarActivity, {});
+
+    expect(result.structuredContent).toMatchObject({
+      latestProton: { fluxPfu: 0.27, sScale: 0 },
+      sScale: 0,
+      sScaleText: 'No radiation storm',
+    });
+    expect(contentText(result)).toContain('**Radiation Storm:** No radiation storm (S-scale 0)');
+  });
+
+  it('renders a missing forecast probability as unavailable and a published 0 as 0%', async () => {
+    useSvc({
+      getSolarProbabilities: vi.fn().mockResolvedValue([
+        {
+          date: '2026-11-29T00:00:00.000Z',
+          cClass1Day: null,
+          cClassProbability: null,
+          mClass1Day: 5,
+          mClassProbability: 5,
+          xClass1Day: 0,
+          xClassProbability: 0,
+          protons1Day: 1,
+          protonEventProbability: 1,
+        },
+        { date: '2026-11-30T00:00:00.000Z', ...UNPUBLISHED_PROBABILITIES },
+        { date: '2026-12-01T00:00:00.000Z', ...UNPUBLISHED_PROBABILITIES },
+      ]),
+    });
+
+    const result = await runToolContract(getSolarActivity, {});
+
+    expect(result.isError).toBeFalsy();
+    const { probabilities } = result.structuredContent as {
+      probabilities: Record<string, unknown>[];
+    };
+    expect(probabilities[0]).toMatchObject({
+      cClass1Day: null,
+      cClassProbability: null,
+      mClass1Day: 5,
+      mClassProbability: 5,
+      xClass1Day: 0,
+      xClassProbability: 0,
+    });
+    expect(probabilities[1]).toMatchObject(UNPUBLISHED_PROBABILITIES);
+    expect(probabilities[2]).toMatchObject(UNPUBLISHED_PROBABILITIES);
+
+    const text = contentText(result);
+    const section = text.slice(text.indexOf('### Flare Probabilities'));
+    expect(section).toContain(
+      '**2026-11-29T00:00:00.000Z:** C=unavailable | M=5% | X=0% | Proton=1%',
+    );
+    for (const date of ['2026-11-30T00:00:00.000Z', '2026-12-01T00:00:00.000Z']) {
+      expect(section).toContain(
+        `**${date}:** C=unavailable | M=unavailable | X=unavailable | Proton=unavailable`,
+      );
+    }
+    // A null deprecated field agrees with its null alias, so no divergence line renders.
+    expect(section).not.toContain('deprecated');
+    expect(section).not.toMatch(/null|NaN|undefined/);
+  });
+
+  it('renders a missing region probability as unavailable, leaving the rest as published', async () => {
+    useSvc({
+      getSolarRegions: vi.fn().mockResolvedValue([
+        { ...mockRegion, cFlareProbability: null, xFlareProbability: 0 },
+        {
+          ...spotlessRegion,
+          cFlareProbability: null,
+          mFlareProbability: null,
+          xFlareProbability: null,
+          protonProbability: null,
+        },
+        // Every probability published as 0, as the feed carried for plage 4582 on 2026-11-29.
+        {
+          ...spotlessRegion,
+          region: 3779,
+          cFlareProbability: 0,
+          mFlareProbability: 0,
+          xFlareProbability: 0,
+          protonProbability: 0,
+        },
+      ]),
+    });
+
+    const result = await runToolContract(getSolarActivity, {});
+
+    expect(result.isError).toBeFalsy();
+    const { activeRegions } = result.structuredContent as {
+      activeRegions: Record<string, unknown>[];
+    };
+    expect(activeRegions[0]).toMatchObject({
+      cFlareProbability: null,
+      mFlareProbability: 30,
+      xFlareProbability: 0,
+      protonProbability: 5,
+    });
+    expect(activeRegions[1]).toMatchObject({
+      cFlareProbability: null,
+      mFlareProbability: null,
+      xFlareProbability: null,
+      protonProbability: null,
+    });
+    expect(activeRegions[2]).toMatchObject({
+      cFlareProbability: 0,
+      mFlareProbability: 0,
+      xFlareProbability: 0,
+      protonProbability: 0,
+    });
+    const text = contentText(result);
+    expect(text).toContain('Flare probability, following day: C=unavailable M=30% X=0% Proton=5%');
+    expect(text).toContain(
+      'Flare probability, following day: C=unavailable M=unavailable X=unavailable Proton=unavailable',
+    );
+    expect(text).toContain('Flare probability, following day: C=0% M=0% X=0% Proton=0%');
+  });
+});
+
+/**
+ * The #56 reproductions and the X-ray null-flux failure, replayed through the real
+ * service: each body, bare `NaN` tokens included, goes through `fetchFeed`'s repair and
+ * the service normalizers before the handler sees it. Only `globalThis.fetch` is stubbed.
+ */
+describe('getSolarActivity replayed through the real service with missing upstream values', () => {
+  const realFetch = globalThis.fetch;
+  const PROTON_PATH = '/json/goes/primary/integral-protons-plot-3-day.json';
+  const XRAY_PATH = '/json/goes/primary/xrays-6-hour.json';
+  let bodies: Record<string, string>;
+
+  beforeEach(async () => {
+    vi.resetAllMocks();
+    const actual = await vi.importActual<
+      typeof import('@/services/space-weather/space-weather-service.js')
+    >('@/services/space-weather/space-weather-service.js');
+    mockGetSpaceWeatherService.mockReturnValue(
+      new actual.SpaceWeatherService({ mcpServerVersion: '0.0.0-test' } as never, {} as never),
+    );
+    bodies = {
+      [XRAY_PATH]: '[]',
+      '/json/goes/primary/xray-flares-7-day.json': '[]',
+      '/json/f107_cm_flux.json': '[]',
+      '/json/solar_probabilities.json': '[]',
+      [PROTON_PATH]: '[]',
+      '/json/solar_regions.json': '[]',
+    };
+    globalThis.fetch = vi.fn((input: unknown) => {
+      const { pathname } = new URL(String(input));
+      const body = bodies[pathname];
+      return body === undefined
+        ? Promise.reject(new Error(`Unstubbed SWPC path: ${pathname}`))
+        : Promise.resolve(new Response(body, { status: 200 }));
+    }) as unknown as typeof globalThis.fetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  it('answers with the newest finite proton and X-ray readings when the newest record is NaN', async () => {
+    bodies[PROTON_PATH] = `[${[
+      '{"time_tag":"2026-11-29T18:20:00Z","satellite":18,"flux":0.27,"energy":">=10 MeV"}',
+      '{"time_tag":"2026-11-29T18:25:00Z","satellite":18,"flux":NaN,"energy":">=10 MeV"}',
+    ].join(',')}]`;
+    bodies[XRAY_PATH] = `[${[
+      '{"time_tag":"2026-11-29T18:20:00Z","satellite":18,"flux":3.9e-7,"energy":"0.1-0.8nm"}',
+      '{"time_tag":"2026-11-29T18:21:00Z","satellite":18,"flux":NaN,"energy":"0.1-0.8nm"}',
+    ].join(',')}]`;
+
+    const result = await runToolContract(getSolarActivity, {});
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      latestXray: { timeTag: '2026-11-29T18:20:00Z', fluxWm2Value: 3.9e-7, flareClassFull: 'B3.9' },
+      latestProton: { timeTag: '2026-11-29T18:20:00Z', fluxPfu: 0.27, sScale: 0 },
+      sScale: 0,
+      sScaleText: 'No radiation storm',
+    });
+    const text = contentText(result);
+    expect(text).toContain('**Flux:** 3.9e-7 W/m²');
+    expect(text).toContain('**Flux:** 0.27 pfu');
+    expect(text).toContain('**Radiation Storm:** No radiation storm (S-scale 0)');
+  });
+
+  it('answers the issue #56 feeds with null S fields and null probabilities on both surfaces', async () => {
+    bodies[PROTON_PATH] = `[${[
+      '{"time_tag":"2026-11-29T18:20:00Z","satellite":18,"flux":null,"energy":">=10 MeV"}',
+      '{"time_tag":"2026-11-29T18:25:00Z","satellite":18,"flux":NaN,"energy":">=10 MeV"}',
+    ].join(',')}]`;
+    bodies['/json/solar_probabilities.json'] = JSON.stringify([
+      {
+        date: '2026-11-29T00:00:00',
+        c_class_1_day: null,
+        m_class_1_day: 5,
+        x_class_1_day: 1,
+        '10mev_protons_1_day': 1,
+      },
+    ]);
+    bodies['/json/solar_regions.json'] = JSON.stringify([
+      {
+        observed_date: '2026-11-29',
+        region: 4585,
+        latitude: 10,
+        longitude: -34,
+        location: 'N10W34',
+        area: 100,
+        spot_class: 'Dao',
+        number_spots: 8,
+        mag_class: 'B',
+        c_xray_events: 0,
+        m_xray_events: 0,
+        x_xray_events: 0,
+        c_flare_probability: null,
+        m_flare_probability: 5,
+        x_flare_probability: 1,
+        proton_probability: 1,
+        first_date: '2026-11-28T11:05:46',
+      },
+    ]);
+
+    const result = await runToolContract(getSolarActivity, {});
+
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as {
+      activeRegions: Record<string, unknown>[];
+      probabilities: Record<string, unknown>[];
+    };
+    expect(structured).toMatchObject({ latestProton: null, sScale: null, sScaleText: null });
+    expect(structured.probabilities[0]).toMatchObject({
+      cClass1Day: null,
+      cClassProbability: null,
+      mClass1Day: 5,
+      mClassProbability: 5,
+    });
+    expect(structured.probabilities[1]).toMatchObject(UNPUBLISHED_PROBABILITIES);
+    expect(structured.activeRegions[0]).toMatchObject({
+      cFlareProbability: null,
+      mFlareProbability: 5,
+      xFlareProbability: 1,
+      protonProbability: 1,
+    });
+    const text = contentText(result);
+    expect(text).toContain('**Radiation Storm:** Unavailable (no ≥10 MeV proton reading)');
+    expect(text).not.toContain('No radiation storm');
+    expect(text).not.toContain('S-scale');
+    expect(text).toContain('**2026-11-29T00:00:00.000Z:** C=unavailable | M=5% | X=1% | Proton=1%');
+    expect(text).toContain('Flare probability, following day: C=unavailable M=5% X=1% Proton=1%');
+  });
+});
+
+/**
+ * The past-hour X-ray window and the flare window are elapsed time from one clock
+ * read, so a DST transition in the process zone (America/Los_Angeles, pinned in
+ * vitest.config.ts) changes neither window's length nor its inclusive edge (#58).
+ */
+describe('getSolarActivity windows across daylight-saving transitions (#58)', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Call the tool at `now`; return the X-ray and flare time tags it kept, plus the rendered text. */
+  async function windowsAt(now: string, xrayTags: string[], flareBegins: string[] = []) {
+    vi.setSystemTime(new Date(now));
+    useSvc({
+      getXrayFlux: vi.fn().mockResolvedValue(
+        xrayTags.map((timeTag) => ({
+          timeTag,
+          satellite: 18,
+          fluxWm2: 1e-6,
+          energy: '0.1-0.8nm',
+        })),
+      ),
+      getXrayFlares: vi
+        .fn()
+        .mockResolvedValue(
+          flareBegins.map((beginTime) =>
+            makeFlare(0, { beginTime, maxTime: beginTime, endTime: beginTime }),
+          ),
+        ),
+    });
+    const result = await runToolContract(getSolarActivity, {});
+    const text = contentText(result);
+    expect(result.isError, text).toBeFalsy();
+    const structured = result.structuredContent as {
+      recentXray: { timeTag: string }[];
+      recentFlares: { beginTime: string }[];
+    };
+    return {
+      xrayKept: structured.recentXray.map((r) => r.timeTag),
+      flaresKept: structured.recentFlares.map((f) => f.beginTime),
+      text,
+    };
+  }
+
+  it('runs in a DST-observing zone, pinned in vitest.config.ts', () => {
+    expect(Intl.DateTimeFormat().resolvedOptions().timeZone).toBe('America/Los_Angeles');
+    expect(new Date('2026-01-15T12:00:00Z').getTimezoneOffset()).toBe(480); // PST
+    expect(new Date('2026-07-15T12:00:00Z').getTimezoneOffset()).toBe(420); // PDT
+  });
+
+  it('keeps the past hour of readings just after a spring-forward transition', async () => {
+    // 10:30Z on 2026-03-08 is 03:30 PDT, 30 minutes after the clocks sprang forward.
+    // One local hour earlier is 02:30, which does not exist and resolves to 03:30,
+    // which would make a 0-minute window.
+    const { xrayKept, text } = await windowsAt('2026-03-08T10:30:00Z', [
+      '2026-03-08T09:30:00Z',
+      '2026-03-08T10:00:00Z',
+    ]);
+    expect(xrayKept).toEqual(['2026-03-08T09:30:00Z', '2026-03-08T10:00:00Z']);
+    expect(text).toContain('2026-03-08T09:30:00Z');
+  });
+
+  it('drops a reading 90 minutes old just after a fall-back transition, and keeps a 24-hour flare window', async () => {
+    // 09:30Z on 2026-11-01 is 01:30 PST; one local hour earlier is 00:30 PDT, which
+    // would make a 2-hour window.
+    const { xrayKept, flaresKept, text } = await windowsAt(
+      '2026-11-01T09:30:00Z',
+      ['2026-11-01T08:00:00Z', '2026-11-01T09:00:00Z'],
+      ['2026-10-31T09:00:00Z', '2026-10-31T09:30:00Z'],
+    );
+    expect(xrayKept).toEqual(['2026-11-01T09:00:00Z']);
+    expect(text).not.toContain('2026-11-01T08:00:00Z');
+    expect(flaresKept).toEqual(['2026-10-31T09:30:00Z']);
+    expect(text).not.toContain('2026-10-31T09:00:00Z');
+  });
+
+  it('keeps the same past-hour window on a day with no transition (control)', async () => {
+    const { xrayKept } = await windowsAt('2026-06-24T06:00:00Z', [
+      '2026-06-24T04:30:00Z',
+      '2026-06-24T05:00:00Z',
+      '2026-06-24T05:30:00Z',
+    ]);
+    expect(xrayKept).toEqual(['2026-06-24T05:00:00Z', '2026-06-24T05:30:00Z']);
+  });
+});
+
+/**
+ * Flare source-region attribution from SWPC's edited events (#60), at the handler seam:
+ * the service double stands in for the edited-events lookup, so these cases cover the
+ * input, the row fields, the rendered suffix, and the notice. The match itself is tested
+ * against real feed records in tests/services/space-weather-service.test.ts, and the
+ * fetch, deadline, cancellation, and degrade paths through the real retry loop in
+ * tests/services/feed-failure-contract.test.ts.
+ */
+describe('getSolarActivity flare source regions (#60)', () => {
+  /** The keys every flare row carried before #60, and still carries alone with the input off. */
+  const FLARE_KEYS = [
+    'beginTime',
+    'maxTime',
+    'endTime',
+    'beginClass',
+    'maxClass',
+    'endClass',
+    'peakFluxWm2',
+    'rScale',
+    'satellite',
+  ];
+
+  /** Three flares, one per attribution status the lookup double below gives them. */
+  const FLARES: XrayFlare[] = [
+    {
+      beginTime: '2026-11-27T10:48:00Z',
+      maxTime: '2026-11-27T10:58:00Z',
+      endTime: '2026-11-27T11:08:00Z',
+      beginClass: 'B2.3',
+      maxClass: 'B4.4',
+      endClass: 'B2.9',
+      peakFluxWm2: 4.4e-7,
+      satellite: 18,
+    },
+    {
+      beginTime: '2026-11-27T18:41:00Z',
+      maxTime: '2026-11-27T18:49:00Z',
+      endTime: '2026-11-27T18:53:00Z',
+      beginClass: 'B5.9',
+      maxClass: 'C3.9',
+      endClass: 'C2.1',
+      peakFluxWm2: 3.9e-6,
+      satellite: 18,
+    },
+    {
+      beginTime: '2026-11-27T23:10:00Z',
+      maxTime: '2026-11-27T23:15:00Z',
+      endTime: null,
+      beginClass: 'B2.0',
+      maxClass: 'B3.0',
+      endClass: null,
+      peakFluxWm2: 3e-7,
+      satellite: 18,
+    },
+  ];
+
+  const ATTRIBUTION: Record<string, unknown> = {
+    '2026-11-27T10:48:00Z': { status: 'unassigned' },
+    '2026-11-27T18:41:00Z': { status: 'assigned', region: 4584 },
+    '2026-11-27T23:10:00Z': { status: 'not_yet_edited' },
+  };
+
+  const regionOf = vi.fn(
+    (flare: Pick<XrayFlare, 'beginTime' | 'satellite'>) => ATTRIBUTION[flare.beginTime],
+  );
+
+  type Structured = {
+    recentFlares: Record<string, unknown>[];
+    activeRegions: unknown[];
+    probabilities: unknown[];
+    notice?: string;
+  };
+
+  function structuredOf(result: ToolResult): Structured {
+    expect(result.isError).toBeFalsy();
+    return result.structuredContent as Structured;
+  }
+
+  /** Every `content[]` text block joined — format()'s block and the enrichment trailer's. */
+  function textOf(result: ToolResult): string {
+    return (result.content ?? [])
+      .map((block) => (block as { text?: string }).text ?? '')
+      .join('\n');
+  }
+
+  /** The rendered flare-event lines, in row order. */
+  function flareLines(text: string): string[] {
+    const section = text.split('### Flare Events\n')[1] ?? '';
+    return section.split('\n').filter((line) => line.startsWith('- '));
+  }
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    regionOf.mockImplementation((flare) => ATTRIBUTION[flare.beginTime]);
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-28T00:00:00Z'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('defaults include_source_region to false and accepts only a boolean', () => {
+    expect(getSolarActivity.input.parse({}).include_source_region).toBe(false);
+    expect(
+      getSolarActivity.input.parse({ include_source_region: true }).include_source_region,
+    ).toBe(true);
+    expect(() => getSolarActivity.input.parse({ include_source_region: 'true' })).toThrow();
+  });
+
+  it('reads no edited events and keeps exactly the nine flare keys when the input is omitted', async () => {
+    const getFlareSourceRegions = vi.fn();
+    useSvc({ getXrayFlares: vi.fn().mockResolvedValue(FLARES), getFlareSourceRegions });
+
+    const omitted = await runToolContract(getSolarActivity, { flare_hours: 168 });
+
+    expect(getFlareSourceRegions).not.toHaveBeenCalled();
+    const structured = structuredOf(omitted);
+    expect(structured.recentFlares.map((row) => Object.keys(row))).toEqual([
+      FLARE_KEYS,
+      FLARE_KEYS,
+      FLARE_KEYS,
+    ]);
+    expect(structured.notice).toBeUndefined();
+    const lines = flareLines(textOf(omitted));
+    expect(lines).toHaveLength(3);
+    for (const line of lines) expect(line.endsWith('| GOES-18')).toBe(true);
+    expect(textOf(omitted)).not.toContain('Region:');
+  });
+
+  it('answers include_source_region=false byte-identically to the input omitted, reading no edited events', async () => {
+    const getFlareSourceRegions = vi.fn();
+    useSvc({ getXrayFlares: vi.fn().mockResolvedValue(FLARES), getFlareSourceRegions });
+
+    const omitted = await runToolContract(getSolarActivity, { flare_hours: 168 });
+    const disabled = await runToolContract(getSolarActivity, {
+      flare_hours: 168,
+      include_source_region: false,
+    });
+
+    expect(disabled.isError).toBeFalsy();
+    expect(JSON.stringify(disabled)).toBe(JSON.stringify(omitted));
+    expect(getFlareSourceRegions).not.toHaveBeenCalled();
+  });
+
+  it('tags each flare with its source region and status on both surfaces when the input is true', async () => {
+    const getFlareSourceRegions = vi.fn().mockResolvedValue({ status: 'available', regionOf });
+    useSvc({ getXrayFlares: vi.fn().mockResolvedValue(FLARES), getFlareSourceRegions });
+
+    const result = await runToolContract(getSolarActivity, {
+      flare_hours: 168,
+      include_source_region: true,
+    });
+
+    expect(getFlareSourceRegions).toHaveBeenCalledTimes(1);
+    expect(regionOf.mock.calls.map(([flare]) => [flare.satellite, flare.beginTime])).toEqual([
+      [18, '2026-11-27T10:48:00Z'],
+      [18, '2026-11-27T18:41:00Z'],
+      [18, '2026-11-27T23:10:00Z'],
+    ]);
+    const structured = structuredOf(result);
+    expect(
+      structured.recentFlares.map(({ sourceRegion, sourceRegionStatus }) => ({
+        sourceRegion,
+        sourceRegionStatus,
+      })),
+    ).toEqual([
+      { sourceRegion: null, sourceRegionStatus: 'unassigned' },
+      { sourceRegion: 4584, sourceRegionStatus: 'assigned' },
+      { sourceRegion: null, sourceRegionStatus: 'not_yet_edited' },
+    ]);
+    expect(structured.recentFlares[0]!).toMatchObject({ beginTime: FLARES[0]!.beginTime });
+    expect(Object.keys(structured.recentFlares[0]!)).toEqual([
+      ...FLARE_KEYS,
+      'sourceRegion',
+      'sourceRegionStatus',
+    ]);
+    expect(structured.notice).toBeUndefined();
+
+    const lines = flareLines(textOf(result));
+    expect(lines).toHaveLength(3);
+    expect(lines[0]!.endsWith('| GOES-18 | Region: none credited yet')).toBe(true);
+    expect(lines[1]!.endsWith('| GOES-18 | Region: AR4584')).toBe(true);
+    expect(lines[2]!.endsWith('| GOES-18 | Region: not yet edited')).toBe(true);
+  });
+
+  it.each([
+    { reason: 'feed_unavailable', guidance: 'Retry in 30–60 seconds' },
+    { reason: 'feed_moved', guidance: 'Retrying will not help' },
+  ])(
+    'omits the region fields, keeps the rest of the answer, and says why when the edited feed is $reason',
+    async ({ reason, guidance }) => {
+      useSvc({
+        getXrayFlares: vi.fn().mockResolvedValue(FLARES),
+        getSolarProbabilities: vi.fn().mockResolvedValue(mockProbabilities),
+        getSolarRegions: vi.fn().mockResolvedValue([mockRegion]),
+        getFlareSourceRegions: vi.fn().mockResolvedValue({ status: 'unavailable', reason }),
+      });
+
+      const result = await runToolContract(getSolarActivity, {
+        flare_hours: 168,
+        include_source_region: true,
+      });
+
+      const structured = structuredOf(result);
+      expect(structured.recentFlares.map((row) => Object.keys(row))).toEqual([
+        FLARE_KEYS,
+        FLARE_KEYS,
+        FLARE_KEYS,
+      ]);
+      expect(structured.recentFlares.map((row) => row.maxClass)).toEqual(['B4.4', 'C3.9', 'B3.0']);
+      expect(structured.activeRegions).toHaveLength(1);
+      expect(structured.probabilities).toHaveLength(2);
+      expect(structured.notice).toContain('Source-region attribution is unavailable');
+      expect(structured.notice).toContain(guidance);
+      const text = textOf(result);
+      expect(text).not.toContain('Region:');
+      expect(text).toContain('Source-region attribution is unavailable');
+      expect(text).toContain(guidance);
+      expect(text).toContain('**AR3782**');
+    },
+  );
+
+  it('joins an empty flare window and an attribution failure into one notice', async () => {
+    // Two hours past the newest fixture flare, so a 1-hour window holds none.
+    vi.setSystemTime(new Date('2026-11-28T01:10:00Z'));
+    useSvc({
+      getXrayFlares: vi.fn().mockResolvedValue(FLARES),
+      getFlareSourceRegions: vi
+        .fn()
+        .mockResolvedValue({ status: 'unavailable', reason: 'feed_unavailable' }),
+    });
+
+    const result = await runToolContract(getSolarActivity, {
+      flare_hours: 1,
+      include_source_region: true,
+    });
+
+    const structured = structuredOf(result);
+    expect(structured.recentFlares).toHaveLength(0);
+    expect(structured.notice).toContain('No flare events began in the requested 1-hour window');
+    expect(structured.notice).toContain('the newest flare the feed carries is B3.0');
+    expect(structured.notice).toContain('Source-region attribution is unavailable');
+    const text = textOf(result);
+    expect(text).toContain('No flare events began in the requested 1-hour window');
+    expect(text).toContain('Source-region attribution is unavailable');
+  });
+
+  it('adds no attribution notice to an empty window when the lookup answered', async () => {
+    vi.setSystemTime(new Date('2026-11-28T01:10:00Z'));
+    useSvc({
+      getXrayFlares: vi.fn().mockResolvedValue(FLARES),
+      getFlareSourceRegions: vi.fn().mockResolvedValue({ status: 'available', regionOf }),
+    });
+
+    const ctx = createMockContext({ errors: getSolarActivity.errors });
+    const input = getSolarActivity.input.parse({ flare_hours: 1, include_source_region: true });
+    await getSolarActivity.handler(input, ctx);
+
+    const notice = getEnrichment(ctx).notice as string;
+    expect(notice).toContain('No flare events began in the requested 1-hour window');
+    expect(notice).not.toContain('Source-region attribution');
+  });
+
+  it('fails the call when the lookup rejects, as it does only on caller cancellation', async () => {
+    const cancelled = new DOMException('The operation was aborted.', 'AbortError');
+    useSvc({
+      getXrayFlares: vi.fn().mockResolvedValue(FLARES),
+      getFlareSourceRegions: vi.fn().mockRejectedValue(cancelled),
+    });
+
+    const ctx = createMockContext({ errors: getSolarActivity.errors });
+    const input = getSolarActivity.input.parse({ flare_hours: 168, include_source_region: true });
+
+    await expect(getSolarActivity.handler(input, ctx)).rejects.toBe(cancelled);
   });
 });

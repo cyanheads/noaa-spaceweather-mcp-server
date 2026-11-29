@@ -1,6 +1,6 @@
 # noaa-spaceweather-mcp-server - Directory Structure
 
-Generated on: 2026-11-21 17:59:26
+Generated on: 2026-11-29 18:53:20
 
 ```text
 noaa-spaceweather-mcp-server/
@@ -160,6 +160,7 @@ noaa-spaceweather-mcp-server/
 │   │           └── index.ts
 │   ├── services/
 │   │   └── space-weather/
+│   │       ├── kp-headline.ts
 │   │       ├── solar-position.ts
 │   │       ├── space-weather-service.ts
 │   │       └── types.ts
@@ -167,7 +168,9 @@ noaa-spaceweather-mcp-server/
 ├── tests/
 │   ├── fixtures/
 │   │   ├── ovation-snapshot-slice.ts
+│   │   ├── swpc-alert-extensions.ts
 │   │   ├── swpc-discussion.ts
+│   │   ├── swpc-edited-events.ts
 │   │   └── swpc-xray-flares.ts
 │   ├── prompts/
 │   ├── resources/
@@ -175,6 +178,7 @@ noaa-spaceweather-mcp-server/
 │   │   └── bundle-agent-docs.test.ts
 │   ├── services/
 │   │   ├── feed-failure-contract.test.ts
+│   │   ├── kp-headline.test.ts
 │   │   ├── solar-position.test.ts
 │   │   └── space-weather-service.test.ts
 │   ├── skills/
@@ -188,6 +192,7 @@ noaa-spaceweather-mcp-server/
 │       ├── get-kp-index.tool.test.ts
 │       ├── get-solar-activity.tool.test.ts
 │       ├── get-solar-wind.tool.test.ts
+│       ├── kp-unavailable-bins.test.ts
 │       ├── markdown-parity.test.ts
 │       └── output-schemas.test.ts
 ├── .dockerignore

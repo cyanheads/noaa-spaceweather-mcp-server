@@ -17,8 +17,8 @@ import type { SpaceWeatherAlert } from '@/services/space-weather/types.js';
  * The window leads because it decides which records were candidates at all, and product
  * type follows because a Summary is never in force whatever its body says. Then the
  * reasons that name a *replacement* — this record is itself a cancellation, a later
- * record cancelled it, a later record superseded or continued it — and only last the generic
- * "its stated end passed".
+ * record cancelled it, a later record superseded, continued, or extended it — and only last
+ * the generic "its stated end passed".
  *
  * That ordering is deliberate: a superseded Watch has usually outlived its own forecast
  * days too, so ranking elapsed validity higher would report the whole Watch chain as
@@ -62,9 +62,10 @@ function endMs(alert: SpaceWeatherAlert): number | null {
  * Serials are per-message-code counters, so the match is scoped to the cancelling
  * record's own code — the same serial under another code is a different product. SWPC
  * reuses a serial within a code on a corrected reissue, so "Original Issue Time:" picks
- * between them when it names one of the candidates; when it names none (a formatting
- * drift upstream), the nearest preceding record under that code and serial is taken
- * rather than missing the cancellation entirely.
+ * between them when it names one of the candidates. When it names none, the nearest
+ * preceding record under that code and serial is taken. That fallback is the normal path
+ * for a cancelled extension: SWPC restates the issue time of the chain's first record
+ * rather than the extension's, so no record carrying the cancelled serial matches it.
  *
  * Resolving one target per cancellation is what keeps a cancellation from clearing its
  * whole message code: a single code cycles CONTINUED → CANCEL → CONTINUED within minutes,
@@ -136,21 +137,25 @@ function resolveSuperseded(all: readonly SpaceWeatherAlert[]): Set<number> {
 }
 
 /**
- * Resolve explicit same-code continuation links across the feed. The two earliest
- * issue times per serial distinguish a unique earlier record from an ambiguous pair
- * regardless of feed order. A newer record retaining the serial does not make an
- * earlier link ambiguous.
+ * Resolve explicit serial links across the feed: an Alert continuation or a Warning
+ * extension replaces the predecessor it names. Each link names its direct predecessor, so
+ * a chain of links leaves only its newest record. A link resolves within its own product
+ * type and message code. The two earliest issue times per serial distinguish a unique
+ * earlier record from an ambiguous pair regardless of feed order. A newer record retaining
+ * the serial does not make an earlier link ambiguous.
  */
 function resolveContinued(all: readonly SpaceWeatherAlert[]): Set<number> {
-  const alerts = all.flatMap((alert, index) => {
-    if (alert.productType !== 'Alert' || alert.cancelled) return [];
+  const records = all.flatMap((alert, index) => {
+    if ((alert.productType !== 'Alert' && alert.productType !== 'Warning') || alert.cancelled) {
+      return [];
+    }
     const issuedMs = Date.parse(alert.issueDatetime);
     return Number.isFinite(issuedMs) ? [{ alert, index, issuedMs }] : [];
   });
   const bySerial = new Map<string, { index: number; firstMs: number; secondMs: number }>();
-  for (const { alert, index, issuedMs } of alerts) {
+  for (const { alert, index, issuedMs } of records) {
     if (alert.serialNumber === null) continue;
-    const key = JSON.stringify([alert.messageCode, alert.serialNumber]);
+    const key = JSON.stringify([alert.productType, alert.messageCode, alert.serialNumber]);
     const existing = bySerial.get(key);
     if (!existing || issuedMs < existing.firstMs) {
       bySerial.set(key, { index, firstMs: issuedMs, secondMs: existing?.firstMs ?? Infinity });
@@ -159,9 +164,11 @@ function resolveContinued(all: readonly SpaceWeatherAlert[]): Set<number> {
     }
   }
   const continued = new Set<number>();
-  for (const { alert, issuedMs } of alerts) {
+  for (const { alert, issuedMs } of records) {
     if (alert.continuesSerialNumber === null) continue;
-    const target = bySerial.get(JSON.stringify([alert.messageCode, alert.continuesSerialNumber]));
+    const target = bySerial.get(
+      JSON.stringify([alert.productType, alert.messageCode, alert.continuesSerialNumber]),
+    );
     if (target && target.firstMs < issuedMs && target.secondMs >= issuedMs) {
       continued.add(target.index);
     }
@@ -172,7 +179,8 @@ function resolveContinued(all: readonly SpaceWeatherAlert[]): Set<number> {
 /**
  * The first reason a record is not in force, or null when it is. A product is in force
  * until something in the feed says otherwise — a stated end that has passed, a
- * cancellation naming it, a superseding Watch, or an explicitly linked continuation.
+ * cancellation naming it, a superseding Watch, or an explicitly linked continuation or
+ * extension.
  */
 function exclusionReason(
   alert: SpaceWeatherAlert,
@@ -251,21 +259,14 @@ const AlertSchema = z
 
 export const getAlerts = tool('noaa_spaceweather_get_alerts', {
   title: 'Get Space Weather Alerts',
-  description:
-    'Active SWPC alerts, watches, and warnings — parsed into structured records with product type, ' +
-    'NOAA scale and level, issue time, serial number, validity window, and plain text. Covers ' +
-    'geomagnetic storms, radio blackouts, and radiation storms. With active_only=false, also ' +
-    'returns informational summaries, expired notices, and cancellations. max_age_hours controls ' +
-    'how far back to look for candidates (default 48 h) — under active_only=true it does not cut ' +
-    'off a product whose validity end is still in the future, and under active_only=false it is a ' +
-    'literal age cutoff. The SWPC feed holds roughly the last 30 days of products.',
+  description: `Active SWPC alerts, watches, and warnings — parsed into structured records with product type, NOAA scale and level, issue time, serial number, validity window, and plain text. Covers geomagnetic storms, radio blackouts, and radiation storms. With active_only=false, also returns informational summaries, expired notices, and cancellations. max_age_hours controls how far back to look for candidates (default 48 h) — under active_only=true it does not cut off a product whose validity end is still in the future, and under active_only=false it is a literal age cutoff. The SWPC feed holds roughly the last 30 days of products.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     active_only: z
       .boolean()
       .default(true)
       .describe(
-        'When true (default), return only in-force Warnings, Watches, and Alerts. Excluded: Summaries and unrecognized products; products whose validity end has passed; cancellation notices; products a later cancellation names by serial; all but the newest record carrying the "THIS SUPERSEDES ANY/ALL PRIOR WATCHES IN EFFECT" line; and Alerts replaced by explicitly linked continuations. Counts per reason ride in the exclusions enrichment field. Set false to return every product in the window, cancellations included (flagged by the cancelled field).',
+        'When true (default), return only in-force Warnings, Watches, and Alerts. Excluded: Summaries and unrecognized products; products whose validity end has passed; cancellation notices; products a later cancellation names by serial; all but the newest record carrying the "THIS SUPERSEDES ANY/ALL PRIOR WATCHES IN EFFECT" line; and Alerts and Warnings replaced by an explicitly linked continuation or extension. Counts per reason ride in the exclusions enrichment field. Set false to return every product in the window, cancellations included (flagged by the cancelled field).',
       ),
     max_age_hours: z
       .number()
@@ -291,7 +292,7 @@ export const getAlerts = tool('noaa_spaceweather_get_alerts', {
     {
       reason: 'feed_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed returns 5xx or 429, times out, or answers with a body that is not parseable JSON. Retried for up to 45 seconds in total before failing.',
+      when: 'SWPC feed returns a 5xx other than 501 or a 429, times out, or answers with a body that is not parseable JSON. Retried for up to 45 seconds in total before failing.',
       retryable: true,
       thrownBy: 'service',
       recovery: 'Retry in 30–60 seconds; SWPC feeds occasionally lag during high-activity events.',
@@ -299,7 +300,7 @@ export const getAlerts = tool('noaa_spaceweather_get_alerts', {
     {
       reason: 'feed_moved',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403). Fails in one attempt.',
+      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403), a 501, or a redirect the client cannot follow. Fails in one attempt.',
       retryable: false,
       thrownBy: 'service',
       recovery:
@@ -323,8 +324,8 @@ export const getAlerts = tool('noaa_spaceweather_get_alerts', {
     let filtered: typeof all;
 
     if (input.active_only) {
-      // A cancellation, supersession, or continuation outside the caller's window
-      // can still replace a record that passed the lookback or validity check.
+      // A cancellation, supersession, continuation, or extension outside the caller's
+      // window can still replace a record that passed the lookback or validity check.
       const filterCtx = {
         nowMs,
         cutoffMs,
@@ -405,7 +406,9 @@ export const getAlerts = tool('noaa_spaceweather_get_alerts', {
         superseded: z.number().describe('Replaced by a newer superseding Watch.'),
         continued: z
           .number()
-          .describe('Replaced by an explicitly linked later Alert continuation.'),
+          .describe(
+            'Replaced by an explicitly linked later continuation (Alert) or extension (Warning).',
+          ),
         validityElapsed: z.number().describe('Validity end already passed.'),
       })
       .optional()
@@ -459,9 +462,9 @@ export const getAlerts = tool('noaa_spaceweather_get_alerts', {
         const scale = alert.noaaScale
           ? ` (${escapeMarkdownInline(alert.noaaScale)})`
           : ' (no NOAA scale)';
-        // The serial is what makes the "Cancel Serial Number:" and "Continuation of
-        // Serial Number:" chains in the body navigable, so it rides here for clients
-        // that render only content[].
+        // The serial is what makes the "Cancel Serial Number:", "Extension to Serial
+        // Number:", and "Continuation of Serial Number:" chains in the body navigable, so
+        // it rides here for clients that render only content[].
         const serial = escapeMarkdownInline(alert.serialNumber ?? 'not stated');
         lines.push(
           `**Issued:** ${escapeMarkdownInline(alert.issueDatetime)} | **Level:** ${alert.level}${scale} | **Serial:** ${serial}`,

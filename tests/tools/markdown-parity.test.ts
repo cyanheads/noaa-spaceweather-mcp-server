@@ -97,6 +97,8 @@ describe('upstream text renders literally under CommonMark', () => {
       currentKp: 5,
       currentGScale: 1,
       auroraLatitude: 'Aurora possible',
+      currentKpTimeTag: `Bin ${text}`,
+      kpUnavailableBins: [`Gap ${text}`],
       yesterday: { date: `Yesterday heading line\n${text}`, G: level, R: level, S: level },
       today: { G: level, R: level, S: level },
       forecast: [],
@@ -110,6 +112,8 @@ describe('upstream text renders literally under CommonMark', () => {
     });
     assertLiteral(output, () => getConditions.format!(output), [
       `Observed heading line\n${text}`,
+      `Bin ${text}`,
+      `Gap ${text}`,
       `Yesterday heading line\n${text}`,
       `Scale ${text}`,
       `Summary ${multiline}`,
@@ -133,9 +137,18 @@ describe('upstream text renders literally under CommonMark', () => {
       currentKp: 5,
       currentGScale: 1,
       auroraLatitude: 'Aurora possible',
+      currentKpTimeTag: `Bin ${text}`,
+      kpUnavailableBins: [`Gap ${text}`],
+      forecastUnavailableBins: [`Forecast gap ${text}`],
       observedCount: 0,
     });
-    assertLiteral(output, () => getKpIndex.format!(output), [`Observed ${text}`, `Scale ${text}`]);
+    assertLiteral(output, () => getKpIndex.format!(output), [
+      `Observed ${text}`,
+      `Scale ${text}`,
+      `Bin ${text}`,
+      `Gap ${text}`,
+      `Forecast gap ${text}`,
+    ]);
   });
 
   it('preserves OVATION time strings', () => {

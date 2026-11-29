@@ -276,13 +276,28 @@ exports[`tool output schemas > noaa_spaceweather_get_conditions keeps its advert
   "additionalProperties": false,
   "properties": {
     "auroraLatitude": {
-      "type": "string",
+      "type": [
+        "string",
+        "null",
+      ],
     },
     "currentGScale": {
-      "type": "number",
+      "type": [
+        "number",
+        "null",
+      ],
     },
     "currentKp": {
-      "type": "number",
+      "type": [
+        "number",
+        "null",
+      ],
+    },
+    "currentKpTimeTag": {
+      "type": [
+        "string",
+        "null",
+      ],
     },
     "discussion": {
       "anyOf": [
@@ -462,6 +477,12 @@ exports[`tool output schemas > noaa_spaceweather_get_conditions keeps its advert
       },
       "type": "array",
     },
+    "kpUnavailableBins": {
+      "items": {
+        "type": "string",
+      },
+      "type": "array",
+    },
     "observedAt": {
       "type": "string",
     },
@@ -575,13 +596,22 @@ exports[`tool output schemas > noaa_spaceweather_get_conditions keeps its advert
               "additionalProperties": false,
               "properties": {
                 "label": {
-                  "type": "string",
+                  "type": [
+                    "string",
+                    "null",
+                  ],
                 },
                 "scale": {
-                  "type": "number",
+                  "type": [
+                    "number",
+                    "null",
+                  ],
                 },
                 "text": {
-                  "type": "string",
+                  "type": [
+                    "string",
+                    "null",
+                  ],
                 },
               },
               "required": [
@@ -595,13 +625,22 @@ exports[`tool output schemas > noaa_spaceweather_get_conditions keeps its advert
               "additionalProperties": false,
               "properties": {
                 "label": {
-                  "type": "string",
+                  "type": [
+                    "string",
+                    "null",
+                  ],
                 },
                 "scale": {
-                  "type": "number",
+                  "type": [
+                    "number",
+                    "null",
+                  ],
                 },
                 "text": {
-                  "type": "string",
+                  "type": [
+                    "string",
+                    "null",
+                  ],
                 },
               },
               "required": [
@@ -615,13 +654,22 @@ exports[`tool output schemas > noaa_spaceweather_get_conditions keeps its advert
               "additionalProperties": false,
               "properties": {
                 "label": {
-                  "type": "string",
+                  "type": [
+                    "string",
+                    "null",
+                  ],
                 },
                 "scale": {
-                  "type": "number",
+                  "type": [
+                    "number",
+                    "null",
+                  ],
                 },
                 "text": {
-                  "type": "string",
+                  "type": [
+                    "string",
+                    "null",
+                  ],
                 },
               },
               "required": [
@@ -654,6 +702,8 @@ exports[`tool output schemas > noaa_spaceweather_get_conditions keeps its advert
     "currentKp",
     "currentGScale",
     "auroraLatitude",
+    "currentKpTimeTag",
+    "kpUnavailableBins",
     "yesterday",
     "today",
     "forecast",
@@ -670,13 +720,28 @@ exports[`tool output schemas > noaa_spaceweather_get_kp_index keeps its advertis
   "additionalProperties": false,
   "properties": {
     "auroraLatitude": {
-      "type": "string",
+      "type": [
+        "string",
+        "null",
+      ],
     },
     "currentGScale": {
-      "type": "number",
+      "type": [
+        "number",
+        "null",
+      ],
     },
     "currentKp": {
-      "type": "number",
+      "type": [
+        "number",
+        "null",
+      ],
+    },
+    "currentKpTimeTag": {
+      "type": [
+        "string",
+        "null",
+      ],
     },
     "forecast": {
       "items": {
@@ -713,6 +778,18 @@ exports[`tool output schemas > noaa_spaceweather_get_kp_index keeps its advertis
           "gLabel",
         ],
         "type": "object",
+      },
+      "type": "array",
+    },
+    "forecastUnavailableBins": {
+      "items": {
+        "type": "string",
+      },
+      "type": "array",
+    },
+    "kpUnavailableBins": {
+      "items": {
+        "type": "string",
       },
       "type": "array",
     },
@@ -757,6 +834,9 @@ exports[`tool output schemas > noaa_spaceweather_get_kp_index keeps its advertis
     "currentKp",
     "currentGScale",
     "auroraLatitude",
+    "currentKpTimeTag",
+    "kpUnavailableBins",
+    "forecastUnavailableBins",
     "observedCount",
   ],
   "type": "object",
@@ -782,7 +862,10 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_activity keeps its ad
             "type": "number",
           },
           "cFlareProbability": {
-            "type": "number",
+            "type": [
+              "number",
+              "null",
+            ],
           },
           "firstObserved": {
             "type": "string",
@@ -797,7 +880,10 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_activity keeps its ad
             "type": "number",
           },
           "mFlareProbability": {
-            "type": "number",
+            "type": [
+              "number",
+              "null",
+            ],
           },
           "magClass": {
             "type": "string",
@@ -809,7 +895,10 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_activity keeps its ad
             "type": "string",
           },
           "protonProbability": {
-            "type": "number",
+            "type": [
+              "number",
+              "null",
+            ],
           },
           "region": {
             "type": "number",
@@ -821,7 +910,10 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_activity keeps its ad
             "type": "number",
           },
           "xFlareProbability": {
-            "type": "number",
+            "type": [
+              "number",
+              "null",
+            ],
           },
         },
         "required": [
@@ -964,31 +1056,55 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_activity keeps its ad
         "additionalProperties": false,
         "properties": {
           "cClass1Day": {
-            "type": "number",
+            "type": [
+              "number",
+              "null",
+            ],
           },
           "cClassProbability": {
-            "type": "number",
+            "type": [
+              "number",
+              "null",
+            ],
           },
           "date": {
             "type": "string",
           },
           "mClass1Day": {
-            "type": "number",
+            "type": [
+              "number",
+              "null",
+            ],
           },
           "mClassProbability": {
-            "type": "number",
+            "type": [
+              "number",
+              "null",
+            ],
           },
           "protonEventProbability": {
-            "type": "number",
+            "type": [
+              "number",
+              "null",
+            ],
           },
           "protons1Day": {
-            "type": "number",
+            "type": [
+              "number",
+              "null",
+            ],
           },
           "xClass1Day": {
-            "type": "number",
+            "type": [
+              "number",
+              "null",
+            ],
           },
           "xClassProbability": {
-            "type": "number",
+            "type": [
+              "number",
+              "null",
+            ],
           },
         },
         "required": [
@@ -1055,6 +1171,20 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_activity keeps its ad
           "satellite": {
             "type": "number",
           },
+          "sourceRegion": {
+            "type": [
+              "number",
+              "null",
+            ],
+          },
+          "sourceRegionStatus": {
+            "enum": [
+              "assigned",
+              "unassigned",
+              "not_yet_edited",
+            ],
+            "type": "string",
+          },
         },
         "required": [
           "beginTime",
@@ -1110,10 +1240,16 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_activity keeps its ad
       "type": "array",
     },
     "sScale": {
-      "type": "number",
+      "type": [
+        "number",
+        "null",
+      ],
     },
     "sScaleText": {
-      "type": "string",
+      "type": [
+        "string",
+        "null",
+      ],
     },
   },
   "required": [

@@ -16,7 +16,7 @@
  */
 
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAlerts } from '@/mcp-server/tools/definitions/get-alerts.tool.js';
 import { getAuroraForecast } from '@/mcp-server/tools/definitions/get-aurora-forecast.tool.js';
@@ -27,6 +27,11 @@ import { getSolarWind } from '@/mcp-server/tools/definitions/get-solar-wind.tool
 import { initSpaceWeatherService } from '@/services/space-weather/space-weather-service.js';
 import { OVATION_SNAPSHOT_SLICE } from '../fixtures/ovation-snapshot-slice.js';
 import { SWPC_DISCUSSION } from '../fixtures/swpc-discussion.js';
+import {
+  SWPC_ATTRIBUTION_FLARES,
+  SWPC_EDITED_OTHER_EVENTS,
+  SWPC_EDITED_XRA_EVENTS,
+} from '../fixtures/swpc-edited-events.js';
 
 /** The `CallToolResult` a client receives — the MCP SDK type, via the runner's own return. */
 type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
@@ -531,6 +536,106 @@ describe('get_conditions observed maxima through the real service (#34, #49)', (
     expect((result.structuredContent as { yesterday: unknown }).yesterday).toBeNull();
     expect(textOf(result)).toContain('24-hour observed maxima are unavailable');
   });
+
+  /** The maxima section of `content[]`, up to the latest levels. */
+  function maximaSection(result: ToolResult): string {
+    const text = textOf(result);
+    return text.slice(
+      text.indexOf('### 24-Hour Observed Maxima'),
+      text.indexOf('### Latest Observed'),
+    );
+  }
+
+  /** Serve the default scales body with `maxima` as key "-1". */
+  function serveMaxima(maxima: unknown): void {
+    installFetch(SCALES_PATH, () =>
+      Promise.resolve(
+        Response.json({
+          '-1': maxima,
+          ...(FEED_BODIES[SCALES_PATH] as Record<string, unknown>),
+        }),
+      ),
+    );
+  }
+
+  it('reports the issued maxima beside an unissued one on both surfaces (#57)', async () => {
+    serveMaxima({
+      DateStamp: '2026-11-28',
+      TimeStamp: '17:53:00',
+      G: { Scale: '0', Text: 'none' },
+      R: { Scale: '2', Text: 'moderate' },
+      S: { Scale: null, Text: null },
+    });
+    const result = await runToolContract(getConditions, {});
+
+    expect(result.isError).toBeFalsy();
+    expect((result.structuredContent as { yesterday: unknown }).yesterday).toEqual({
+      date: '2026-11-28',
+      G: { scale: 0, text: 'none', label: 'G0' },
+      R: { scale: 2, text: 'moderate', label: 'R2' },
+      S: { scale: null, text: null, label: null },
+    });
+    expect(maximaSection(result)).toContain('**SWPC date stamp:** 2026-11-28');
+    expect(maximaSection(result)).toContain('**Radio Blackout (R):** R2 (scale 2) moderate');
+    expect(maximaSection(result)).toContain('**Solar Radiation (S):** Not issued');
+  });
+
+  it('reads a key "-1" scale that is not a whole number 0–5 as unissued, never an error (#57)', async () => {
+    serveMaxima({
+      DateStamp: '2026-11-28',
+      TimeStamp: '17:53:00',
+      G: { Scale: '1', Text: 'minor' },
+      R: { Scale: '2.5', Text: 'moderate' },
+      S: { Scale: '0', Text: 'none' },
+    });
+    const result = await runToolContract(getConditions, {});
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      yesterday: {
+        G: { scale: 1, label: 'G1' },
+        R: { scale: null, text: null, label: null },
+        S: { scale: 0, label: 'S0' },
+      },
+    });
+    expect(maximaSection(result)).toContain('**Radio Blackout (R):** Not issued');
+    expect(textOf(result)).not.toContain('R2.5');
+    expect(textOf(result)).not.toContain('scale 2.5');
+  });
+
+  it('renders every issued "none" descriptor as written in an all-quiet snapshot (#61)', async () => {
+    const quiet = {
+      DateStamp: '2026-11-28',
+      TimeStamp: '18:28:00',
+      G: { Scale: '0', Text: 'none' },
+      R: { Scale: '0', Text: 'none', MinorProb: null, MajorProb: null },
+      S: { Scale: '0', Text: 'none', Prob: null },
+    };
+    installFetch(SCALES_PATH, () =>
+      Promise.resolve(
+        Response.json({
+          '-1': quiet,
+          '0': { ...quiet, DateStamp: '2026-11-29' },
+          '1': {
+            ...quiet,
+            DateStamp: '2026-11-29',
+            R: { Scale: null, Text: null, MinorProb: '5', MajorProb: '1' },
+            S: { Scale: null, Text: null, Prob: '1' },
+          },
+        }),
+      ),
+    );
+    const result = await runToolContract(getConditions, {});
+    const text = textOf(result);
+
+    expect(result.isError).toBeFalsy();
+    // Seven issued "none" descriptors: three maxima, three latest levels, one forecast G.
+    expect(JSON.stringify(result.structuredContent).match(/"text":"none"/g)).toHaveLength(7);
+    expect(text.match(/\(scale 0\) none/g)).toHaveLength(7);
+    expect(text).toContain('**Geomagnetic (G):** G0 (scale 0) none');
+    expect(text).toContain('**2026-11-29:** G0 (scale 0) none | R: 5% R1–R2, 1% R3+ | S: 1% S1+');
+    expect(text).not.toContain('(scale 0) —');
+  });
 });
 
 describe('get_conditions periods and unissued scale levels (#47, #49)', () => {
@@ -628,6 +733,39 @@ describe('get_conditions periods and unissued scale levels (#47, #49)', () => {
       recovery: { hint },
     });
     expect(textOf(result)).toContain(`Recovery: ${hint}`);
+    expect(attemptsFor(SCALES_PATH)).toBe(1);
+  });
+
+  /**
+   * Forecast R/S levels are supplementary, unlike a forecast G: one that is not a whole
+   * number 0–5 reads as unissued beside its probabilities, not as `feed_moved`.
+   */
+  it('reads a forecast R scale that is not a whole number 0–5 as unissued', async () => {
+    const result = await callWithFailure(getConditions, {}, SCALES_PATH, () =>
+      Promise.resolve(
+        Response.json({
+          '0': latest,
+          '2': {
+            ...forecast,
+            R: { Scale: '2.5', Text: 'moderate', MinorProb: '5', MajorProb: '1' },
+          },
+        }),
+      ),
+    );
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      forecast: [
+        {
+          date: '2026-10-22',
+          R: { scale: null, text: null, label: null, minorProbPercent: 5, majorProbPercent: 1 },
+        },
+      ],
+    });
+    expect(textOf(result)).toContain(
+      '**2026-10-22:** G2 (scale 2) moderate | R: 5% R1–R2, 1% R3+ |',
+    );
+    expect(textOf(result)).not.toContain('R2.5');
     expect(attemptsFor(SCALES_PATH)).toBe(1);
   });
 });
@@ -987,12 +1125,19 @@ describe('contract reachability across the tool surface', () => {
 
     expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
     expect(error.data?.reason).toBe('feed_moved');
+    expect(error.data?.retryable).toBe(false);
     expect(error.data?.recovery).toEqual({ hint });
     expect(textOf(result)).toContain(`Recovery: ${hint}`);
+    expect(textOf(result)).toContain('(reason feed_moved · not retryable)');
     expect(error.data?.path).toBe(path);
     expect(attemptsFor(path)).toBe(1);
   });
 
+  /**
+   * The service throws `feed_unavailable` without a `retryable` of its own; the
+   * contract entry's `retryable: true` reaches the wire at the handler boundary, on
+   * `data` and as the closing trailer's `retryable` term.
+   */
   it.each(TOOLS)('$name produces feed_unavailable on the wire', async ({ definition, path }) => {
     const result = await callWithFailure(
       definition,
@@ -1005,8 +1150,10 @@ describe('contract reachability across the tool surface', () => {
 
     expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
     expect(error.data?.reason).toBe('feed_unavailable');
+    expect(error.data?.retryable).toBe(true);
     expect(error.data?.recovery).toEqual({ hint });
     expect(textOf(result)).toContain(`Recovery: ${hint}`);
+    expect(textOf(result)).toContain('(reason feed_unavailable · retryable)');
     expect(error.data?.path).toBe(path);
     expect(error.data?.retryAttempts).toBe(4);
     expect(attemptsFor(path)).toBe(4);
@@ -1023,5 +1170,403 @@ describe('contract reachability across the tool surface', () => {
       expect(moved?.recovery).toMatch(/will not help/i);
       expect(moved?.recovery).not.toBe(unavailable?.recovery);
     }
+  });
+});
+
+/**
+ * A redirect the client cannot follow comes back identical on every retry, so it is a
+ * permanent failure. `fetchWithTimeout` follows a 301, 302, 303, 307, or 308 carrying a
+ * `Location` itself; what reaches the classifier is a chain it gave up on — past its hop
+ * limit (`too_many_redirects`) or onto a non-HTTP target (`invalid_url`), both
+ * `ValidationError` — or a final 3xx it never follows: a 300, a 304, or a redirect status
+ * with no `Location`, each `InvalidRequest`. None is retried, so each must reach the wire
+ * as `feed_moved`, not retryable, with the contract hint rather than the framework's own,
+ * which tells the caller to change a URL it never chose.
+ *
+ * A 501 is the one status the framework marks `retryable: false` while keeping a code in
+ * the transient set (`ServiceUnavailable`): the upstream declares the method absent, so
+ * `withRetry` fails it at once. It belongs with the same reason, not with the retried 5xx.
+ */
+describe('a failure the framework will not retry classifies as feed_moved', () => {
+  /** Where the target path's first response redirects to. */
+  const hopUrl = (path: string): string => `${BASE_URL}${path}?hop`;
+
+  /** A bodiless redirect response; `location` omitted sends no `Location` header. */
+  function redirect(status: number, location?: string): FeedFailure {
+    return () =>
+      Promise.resolve(
+        new Response(null, { status, ...(location !== undefined && { headers: { location } }) }),
+      );
+  }
+
+  let hops = 0;
+
+  /**
+   * Route `targetPath` through one 301 to {@link hopUrl}, which `hop` answers. Requests to
+   * the hop URL are counted apart from `targetPath`'s, so `attemptsFor(targetPath)` stays
+   * the attempt count however many hops each attempt follows.
+   */
+  function installHop(targetPath: string, hop: FeedFailure): void {
+    installFetch(targetPath, redirect(301, hopUrl(targetPath)));
+    const routed = globalThis.fetch;
+    hops = 0;
+    globalThis.fetch = ((input: unknown, init?: RequestInit) => {
+      if (String(input) !== hopUrl(targetPath)) return routed(input as never, init);
+      hops += 1;
+      return hop(init);
+    }) as unknown as typeof globalThis.fetch;
+  }
+
+  /** Run a tool against whatever fetch stub is installed, past the whole retry budget. */
+  async function settle(
+    definition: Parameters<typeof runToolContract>[0],
+    options?: Parameters<typeof runToolContract>[2],
+  ): Promise<ToolResult> {
+    const pending = runToolContract(definition, {}, options);
+    await vi.advanceTimersByTimeAsync(300_000);
+    return pending;
+  }
+
+  /** The wire shape every non-retried failure must take on `get_alerts`. */
+  function expectFeedMoved(result: ToolResult, status: number | undefined): void {
+    const error = errorOf(result);
+    const hint = declaredRecovery(getAlerts, 'feed_moved');
+    const text = textOf(result);
+
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data?.reason).toBe('feed_moved');
+    expect(error.data?.retryable).toBe(false);
+    expect(error.data?.recovery).toEqual({ hint });
+    expect(text).toContain(`Recovery: ${hint}`);
+    expect(text).toContain('(reason feed_moved · not retryable');
+    expect(error.data?.path).toBe(ALERTS_PATH);
+    expect(error.data?.status).toBe(status);
+    expect(attemptsFor(ALERTS_PATH)).toBe(1);
+    expect(error.data?.retryAttempts).toBeUndefined();
+  }
+
+  it('classifies a self-redirect loop past the hop limit, after following the chain', async () => {
+    installHop(ALERTS_PATH, redirect(302, hopUrl(ALERTS_PATH)));
+    const result = await settle(getAlerts);
+
+    expectFeedMoved(result, undefined);
+    expect(hops).toBeGreaterThan(1);
+  });
+
+  it.each([
+    {
+      label: 'a 300 carrying a Location',
+      status: 300,
+      failure: redirect(300, hopUrl(ALERTS_PATH)),
+    },
+    { label: 'a 304', status: 304, failure: redirect(304) },
+    { label: 'a 301 with no Location', status: 301, failure: redirect(301) },
+    {
+      label: 'a 302 onto a non-HTTP target',
+      status: undefined,
+      failure: redirect(302, 'ftp://services.swpc.noaa.gov/products/alerts.json'),
+    },
+  ])(
+    'classifies $label as feed_moved, not retryable, in one attempt',
+    async ({ status, failure }) => {
+      installFetch(ALERTS_PATH, failure);
+      expectFeedMoved(await settle(getAlerts), status);
+    },
+  );
+
+  it('classifies a 501, which the framework marks not retryable, as feed_moved in one attempt', async () => {
+    installFetch(ALERTS_PATH, httpStatus(501, 'Not Implemented'));
+    expectFeedMoved(await settle(getAlerts), 501);
+  });
+
+  it('keeps a retried 503 as feed_unavailable, retryable, after four attempts', async () => {
+    installFetch(ALERTS_PATH, httpStatus(503, 'Service Unavailable'));
+    const result = await settle(getAlerts);
+    const error = errorOf(result);
+    const hint = declaredRecovery(getAlerts, 'feed_unavailable');
+
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data?.reason).toBe('feed_unavailable');
+    expect(error.data?.retryable).toBe(true);
+    expect(error.data?.recovery).toEqual({ hint });
+    expect(textOf(result)).toContain(`Recovery: ${hint}`);
+    expect(textOf(result)).toContain('(reason feed_unavailable · retryable');
+    expect(error.data?.status).toBe(503);
+    expect(attemptsFor(ALERTS_PATH)).toBe(4);
+    expect(error.data?.retryAttempts).toBe(4);
+  });
+
+  it('follows a 301 onto a feed that answers, with no failure', async () => {
+    installHop(ALERTS_PATH, () => Promise.resolve(Response.json([])));
+    const result = await settle(getAlerts);
+
+    expect(result.isError).toBeFalsy();
+    expect(hops).toBe(1);
+    expect(attemptsFor(ALERTS_PATH)).toBe(1);
+  });
+
+  it.each([
+    { status: 404, reason: 'feed_moved', retryable: false, attempts: 1 },
+    { status: 503, reason: 'feed_unavailable', retryable: true, attempts: 4 },
+  ])(
+    'classifies a followed 301 ending in $status by the status it ended on',
+    async ({ status, reason, retryable, attempts }) => {
+      installHop(ALERTS_PATH, httpStatus(status));
+      const result = await settle(getAlerts);
+      const error = errorOf(result);
+      const hint = declaredRecovery(getAlerts, reason);
+
+      expect(error.data?.reason).toBe(reason);
+      expect(error.data?.retryable).toBe(retryable);
+      expect(error.data?.recovery).toEqual({ hint });
+      expect(textOf(result)).toContain(`Recovery: ${hint}`);
+      expect(error.data?.status).toBe(status);
+      expect(attemptsFor(ALERTS_PATH)).toBe(attempts);
+      expect(hops).toBe(attempts);
+    },
+  );
+
+  it('leaves a caller abort mid-chain as RequestCancelled with no declared reason', async () => {
+    const controller = new AbortController();
+    installHop(ALERTS_PATH, abortCaller(controller));
+    const result = await settle(getAlerts, { context: { signal: controller.signal } });
+    const error = errorOf(result);
+
+    expect(error.code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(error.data?.reason).toBeUndefined();
+    expect(error.data?.recovery).toBeUndefined();
+    expect(attemptsFor(ALERTS_PATH)).toBe(1);
+  });
+});
+
+/**
+ * Flare source-region attribution (#60) is an opt-in side lookup on the solar-activity
+ * call. With the real service and retry ladder running, every edited-events failure but
+ * a caller abort has to leave the primary answer standing, settle inside one ladder's
+ * budget, and say why in the notice; a caller abort has to stay a cancellation.
+ */
+describe('the edited-events side lookup never sinks or stalls the solar-activity answer (#60)', () => {
+  const EDITED_PATH = '/json/edited_events.json';
+  /** A client's request timeout — the bound the degraded answer has to beat. */
+  const CLIENT_TIMEOUT_MS = 60_000;
+  /** The per-feed retry ladder's wall-clock budget (#41). */
+  const LADDER_BUDGET_MS = 45_000;
+  const INPUT = { flare_hours: 168, include_source_region: true };
+
+  type Answer = { recentFlares: Record<string, unknown>[]; notice?: string };
+
+  /** HTTP 200 carrying `body` as JSON. */
+  const json =
+    (body: unknown): FeedFailure =>
+    () =>
+      Promise.resolve(Response.json(body));
+
+  /** HTTP 200 carrying `body` after `delayMs` on the fake clock, unless the request aborts first. */
+  const slowJson =
+    (delayMs: number, body: unknown): FeedFailure =>
+    (init) =>
+      new Promise((resolve, reject) => {
+        const timer = setTimeout(() => resolve(Response.json(body)), delayMs);
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer);
+            reject(init.signal?.reason);
+          },
+          { once: true },
+        );
+      });
+
+  /**
+   * Route the edited-events feed to `edited` and the flare feed to the fixture flares,
+   * plus any `extra` overrides; every other path answers from FEED_BODIES.
+   */
+  function installAttribution(edited: FeedFailure, extra: Record<string, FeedFailure> = {}): void {
+    installFetch(EDITED_PATH, edited);
+    const routed = globalThis.fetch;
+    const routes: Record<string, FeedFailure> = {
+      [FLARES_PATH]: json(SWPC_ATTRIBUTION_FLARES),
+      ...extra,
+    };
+    globalThis.fetch = ((input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
+      const route = routes[swpcPath(String(input))];
+      if (!route) return routed(input, init);
+      fetchCalls.push(String(input));
+      return route(init);
+    }) as typeof globalThis.fetch;
+  }
+
+  function answerOf(result: ToolResult): Answer {
+    expect(result.isError).toBeFalsy();
+    return result.structuredContent as Answer;
+  }
+
+  /** Every `content[]` text block joined — format()'s block and the enrichment trailer's. */
+  function allTextOf(result: ToolResult): string {
+    return (result.content ?? [])
+      .map((block) => (block as { text?: string }).text ?? '')
+      .join('\n');
+  }
+
+  /** Run the call to completion on the fake clock, timing it from start to settle. */
+  async function timedCall(): Promise<{ elapsedMs: number; result: ToolResult }> {
+    const startedAt = Date.now();
+    let settledAt = Number.NaN;
+    const pending = runToolContract(getSolarActivity, INPUT).then((result) => {
+      settledAt = Date.now();
+      return result;
+    });
+    await vi.advanceTimersByTimeAsync(300_000);
+    const result = await pending;
+    return { elapsedMs: settledAt - startedAt, result };
+  }
+
+  const hasNoRegionFields = (row: Record<string, unknown>) =>
+    !('sourceRegion' in row) && !('sourceRegionStatus' in row);
+
+  beforeEach(() => {
+    vi.setSystemTime(new Date('2026-11-29T18:00:00Z'));
+  });
+
+  it('attributes real flare records through the real service and retry funnel', async () => {
+    installAttribution(json([...SWPC_EDITED_XRA_EVENTS, ...SWPC_EDITED_OTHER_EVENTS]));
+
+    const result = await runToolContract(getSolarActivity, INPUT);
+    const { recentFlares, notice } = answerOf(result);
+
+    expect(recentFlares.map((f) => [f.beginTime, f.sourceRegionStatus, f.sourceRegion])).toEqual([
+      ['2026-11-27T10:48:00Z', 'unassigned', null],
+      ['2026-11-27T16:19:00Z', 'assigned', 4583],
+      ['2026-11-27T16:28:00Z', 'assigned', 4583],
+      ['2026-11-27T18:06:00Z', 'assigned', 4584],
+      ['2026-11-27T18:41:00Z', 'assigned', 4584],
+      ['2026-11-29T02:52:00Z', 'unassigned', null],
+      ['2026-11-29T05:49:00Z', 'not_yet_edited', null],
+    ]);
+    expect(notice).toBeUndefined();
+    expect(textOf(result)).toContain(
+      'began 2026-11-27T18:41:00Z as B5.9 | decayed 2026-11-27T18:53:00Z to C2.1 | GOES-18 | Region: AR4584',
+    );
+    expect(attemptsFor(EDITED_PATH)).toBe(1);
+  });
+
+  it('never requests the edited-events feed with include_source_region off', async () => {
+    installAttribution(json(SWPC_EDITED_XRA_EVENTS));
+
+    const result = await runToolContract(getSolarActivity, { flare_hours: 168 });
+
+    expect(answerOf(result).recentFlares.every(hasNoRegionFields)).toBe(true);
+    expect(attemptsFor(EDITED_PATH)).toBe(0);
+    expect(attemptsFor(FLARES_PATH)).toBe(1);
+  });
+
+  it('settles a hung edited-events feed inside one ladder budget with the flares and a notice', async () => {
+    const signals: AbortSignal[] = [];
+    installAttribution((init) => {
+      if (init?.signal) signals.push(init.signal);
+      return noAnswer()(init);
+    });
+
+    const { elapsedMs, result } = await timedCall();
+    const { recentFlares, notice } = answerOf(result);
+
+    expect(elapsedMs).toBeLessThan(CLIENT_TIMEOUT_MS);
+    expect(elapsedMs).toBeLessThanOrEqual(LADDER_BUDGET_MS + 50);
+    expect(recentFlares).toHaveLength(7);
+    expect(recentFlares.every(hasNoRegionFields)).toBe(true);
+    expect(notice).toContain('Source-region attribution is unavailable');
+    expect(notice).toContain('Retry in 30–60 seconds');
+    expect(allTextOf(result)).toContain('Source-region attribution is unavailable');
+    expect(allTextOf(result)).not.toContain('Region:');
+    expect(attemptsFor(EDITED_PATH)).toBe(3);
+    expect(signals).toHaveLength(3);
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+  });
+
+  it('runs the lookup beside the six feeds, so a slow feed and a hung lookup cost one budget', async () => {
+    // Awaited after the other feeds, the lookup's 45 s ladder would start at 14 s and
+    // settle near 59 s; run in the same Promise.all, the call settles with the ladder.
+    installAttribution(noAnswer(), { [XRAY_PATH]: slowJson(14_000, []) });
+
+    const { elapsedMs, result } = await timedCall();
+
+    expect(answerOf(result).notice).toContain('Source-region attribution is unavailable');
+    expect(elapsedMs).toBeGreaterThanOrEqual(LADDER_BUDGET_MS - 50);
+    expect(elapsedMs).toBeLessThanOrEqual(LADDER_BUDGET_MS + 50);
+    expect(attemptsFor(XRAY_PATH)).toBe(1);
+  });
+
+  it.each([
+    {
+      failure: 'a 404',
+      serve: httpStatus(404, 'Not Found'),
+      attempts: 1,
+      guidance: 'Retrying will not help',
+    },
+    {
+      failure: 'a 503',
+      serve: httpStatus(503, 'Service Unavailable'),
+      attempts: 4,
+      guidance: 'Retry in 30–60 seconds',
+    },
+    {
+      failure: 'a body that is not an array',
+      serve: json({ events: [] }),
+      attempts: 1,
+      guidance: 'Retrying will not help',
+    },
+  ])(
+    'answers with the flares and a notice when the edited-events feed returns $failure',
+    async ({ serve, attempts, guidance }) => {
+      installAttribution(serve);
+
+      const { result } = await timedCall();
+      const { recentFlares, notice } = answerOf(result);
+
+      expect(recentFlares).toHaveLength(7);
+      expect(recentFlares.every(hasNoRegionFields)).toBe(true);
+      expect(notice).toContain('Source-region attribution is unavailable');
+      expect(notice).toContain(guidance);
+      expect(allTextOf(result)).toContain(guidance);
+      expect(attemptsFor(EDITED_PATH)).toBe(attempts);
+    },
+  );
+
+  it('fails as cancelled, never as a degraded answer, when the caller aborts during a hung lookup', async () => {
+    installAttribution(noAnswer());
+    const controller = new AbortController();
+    const ctx = createMockContext({ signal: controller.signal, errors: getSolarActivity.errors });
+    const settled = Promise.resolve(
+      getSolarActivity.handler(getSolarActivity.input.parse(INPUT), ctx),
+    ).then(
+      () => 'resolved',
+      (error: unknown) => error,
+    );
+
+    // Every required feed has answered; only the lookup's first attempt is still waiting.
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(attemptsFor(FLARES_PATH)).toBe(1);
+    expect(attemptsFor(EDITED_PATH)).toBe(1);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(await settled).not.toBe('resolved');
+    expect(attemptsFor(EDITED_PATH)).toBe(1);
+  });
+
+  it('reaches the wire as RequestCancelled when the caller aborts during a hung lookup', async () => {
+    installAttribution(noAnswer());
+    const controller = new AbortController();
+    const pending = runToolContract(getSolarActivity, INPUT, {
+      context: { signal: controller.signal },
+    });
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const error = errorOf(await pending);
+
+    expect(error.code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(error.data?.reason).toBeUndefined();
   });
 });

@@ -93,17 +93,7 @@ const MagSchema = z
 
 export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
   title: 'Get Solar Wind',
-  description:
-    'Real-time solar wind measurements from the active spacecraft at L1: proton speed (km/s), ' +
-    'density (n/cm³), temperature (K), and the critical Bz component (southward Bz = negative = ' +
-    'storm driver). Returns the recent plasma and magnetic field time series within the requested ' +
-    'window, oldest first, each record tagged with the reporting spacecraft and bounded to 200 ' +
-    'records per series unless resolution is set to "full" — or omitted entirely under "summary", ' +
-    'which keeps the latest readings, Bz status, and window extremes (peak speed, density, and Bt; ' +
-    'most southward Bz; minutes of southward Bz) for "what is Bz doing now" questions. ' +
-    'Bz < −10 nT for sustained periods is a primary geomagnetic storm trigger — use alongside ' +
-    'noaa_spaceweather_get_kp_index to see whether elevated solar wind has translated into a ' +
-    'geomagnetic storm.',
+  description: `Real-time solar wind measurements from the active spacecraft at L1: proton speed (km/s), density (n/cm³), temperature (K), and the critical Bz component (southward Bz = negative = storm driver). Returns the recent plasma and magnetic field time series within the requested window, oldest first, each record tagged with the reporting spacecraft and bounded to 200 records per series unless resolution is set to "full" — or omitted entirely under "summary", which keeps the latest readings, Bz status, and window extremes (peak speed, density, and Bt; most southward Bz; minutes of southward Bz) for "what is Bz doing now" questions. Bz < −10 nT for sustained periods is a primary geomagnetic storm trigger — use alongside noaa_spaceweather_get_kp_index to see whether elevated solar wind has translated into a geomagnetic storm.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     window_hours: z
@@ -113,27 +103,13 @@ export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
       .max(168)
       .default(3)
       .describe(
-        'Hours of recent solar wind history to return (1–168, default 3). Records update ~every 1 ' +
-          'min, but the feed only carries roughly the last 24 hours — a larger window returns the ' +
-          'whole feed, not more history, and at the default resolution the returned series stay ' +
-          'bounded to 200 records each rather than growing with the window. When a window comes ' +
-          'back empty, feedStalenessHours and latestFeedPlasmaTime/latestFeedMagTime report how ' +
-          'current the feed actually is.',
+        `Hours of recent solar wind history to return (1–168, default 3). Records update ~every 1 min, but the feed only carries roughly the last 24 hours — a larger window returns the whole feed, not more history, and at the default resolution the returned series stay bounded to 200 records each rather than growing with the window. When a window comes back empty, feedStalenessHours and latestFeedPlasmaTime/latestFeedMagTime report how current the feed actually is.`,
       ),
     resolution: z
       .enum(['summary', 'reduced', 'full'])
       .default('reduced')
       .describe(
-        'Detail level of the returned plasma and mag series. "summary" returns both series ' +
-          'empty and keeps every headline field — about 2 KB whatever the window. "reduced" ' +
-          '(default) bounds each series to at most 200 records: the window is bucketed by ' +
-          "record count and one real measurement is emitted per bucket — the bucket's fastest " +
-          'speed for plasma, its most southward Bz for mag — with the newest record in the ' +
-          'window always last. A series already inside the bound is returned untouched, so a ' +
-          'default 3-hour call is unaffected. "full" returns every record in the window (~1,400 ' +
-          'per series over 24 hours, a ~540 KB response). The headline fields — latestPlasma, ' +
-          'latestMag, bzStatus, bzMinInWindow, and the window maxima and southward-Bz minutes — ' +
-          'are computed from the full window at every resolution.',
+        `Detail level of the returned plasma and mag series. "summary" returns both series empty and keeps every headline field — about 2 KB whatever the window. "reduced" (default) bounds each series to at most 200 records: the window is bucketed by record count and one real measurement is emitted per bucket — the bucket's fastest speed for plasma, its most southward Bz for mag — with the newest record in the window always last. A series already inside the bound is returned untouched, so a default 3-hour call is unaffected. "full" returns every record in the window (~1,400 per series over 24 hours, a ~540 KB response). The headline fields — latestPlasma, latestMag, bzStatus, bzMinInWindow, and the window maxima and southward-Bz minutes — are computed from the full window at every resolution.`,
       ),
   }),
   output: z.object({
@@ -254,7 +230,7 @@ export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
     {
       reason: 'feed_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed returns 5xx or 429, times out, or answers with a body that is not parseable JSON. Retried for up to 45 seconds in total before failing.',
+      when: 'SWPC feed returns a 5xx other than 501 or a 429, times out, or answers with a body that is not parseable JSON. Retried for up to 45 seconds in total before failing.',
       retryable: true,
       thrownBy: 'service',
       recovery: 'Retry in 30–60 seconds; SWPC feeds occasionally lag during high-activity events.',
@@ -262,7 +238,7 @@ export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
     {
       reason: 'feed_moved',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403). Fails in one attempt.',
+      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403), a 501, or a redirect the client cannot follow. Fails in one attempt.',
       retryable: false,
       thrownBy: 'service',
       recovery:

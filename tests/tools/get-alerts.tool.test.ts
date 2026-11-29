@@ -4,8 +4,18 @@
  */
 
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SpaceWeatherAlert } from '@/services/space-weather/types.js';
+import {
+  type RawAlertRecord,
+  WARK04_EXTENSION_PAIR,
+  WARK04_ORPHAN_EXTENSION,
+  WARK04_SHORTENING_EXTENSION,
+  WARK04_TWELVE_EXTENSION_CHAIN,
+  WARK04_TWO_EXTENSION_CHAIN,
+  WARK05_REUSED_SERIAL_EXTENSION,
+  WARPX1_CANCELLED_EXTENSION_CHAIN,
+} from '../fixtures/swpc-alert-extensions.js';
 
 vi.mock('@/services/space-weather/space-weather-service.js', () => ({
   getSpaceWeatherService: vi.fn(),
@@ -45,6 +55,19 @@ function makeAlert(overrides: Partial<SpaceWeatherAlert> = {}): SpaceWeatherAler
 function excludedTotal(enrichment: Record<string, unknown>): number {
   const counts = enrichment.exclusions as Record<string, number> | undefined;
   return counts ? Object.values(counts).reduce((sum, n) => sum + n, 0) : 0;
+}
+
+type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
+
+/** `messageCode/serialNumber` of every returned record, in result order. */
+function returned(result: ToolResult): string[] {
+  const { alerts } = result.structuredContent as { alerts: SpaceWeatherAlert[] };
+  return alerts.map((a) => `${a.messageCode}/${a.serialNumber}`);
+}
+
+/** The `content[]` surface as one searchable string. */
+function contentText(result: ToolResult): string {
+  return JSON.stringify(result.content);
 }
 
 describe('alert continuation chains', () => {
@@ -213,6 +236,191 @@ describe('alert continuation chains', () => {
     expect(getAlerts.input.safeParse({ max_age_hours: 721 }).success).toBe(false);
     expect(getAlerts.input.safeParse({ max_age_hours: 0 }).success).toBe(false);
     expect(getAlerts.input.safeParse({ active_only: 'false' }).success).toBe(false);
+  });
+});
+
+describe('warning extension chains (#53)', () => {
+  type ServiceModule = typeof import('@/services/space-weather/space-weather-service.js');
+
+  /**
+   * The real feed client, so a replay runs captured records through the service's parser
+   * before the handler filters them; only the network edge is stubbed.
+   */
+  let RealService: ServiceModule['SpaceWeatherService'];
+
+  beforeAll(async () => {
+    ({ SpaceWeatherService: RealService } = await vi.importActual<ServiceModule>(
+      '@/services/space-weather/space-weather-service.js',
+    ));
+  });
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  /** Serve `records` as the alerts feed, with the clock frozen at `now`. */
+  function replay(records: readonly RawAlertRecord[], now: string): void {
+    vi.setSystemTime(new Date(now));
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => Promise.resolve(Response.json(records))),
+    );
+    mockGetSpaceWeatherService.mockReturnValue(
+      new RealService({ mcpServerVersion: '0.0.0-test' } as never, {} as never),
+    );
+  }
+
+  it('returns only the extension of a Warning still in force, and both under active_only=false', async () => {
+    replay(WARK04_EXTENSION_PAIR, '2026-11-19T02:00:00Z');
+
+    const active = await runToolContract(getAlerts, {});
+    expect(returned(active)).toEqual(['WARK04/5457']);
+    expect(active.structuredContent).toMatchObject({ totalCount: 1, exclusions: { continued: 1 } });
+    expect(excludedTotal(active.structuredContent as Record<string, unknown>)).toBe(1);
+    expect(contentText(active)).toContain('**Excluded:** 1 continued');
+    expect(contentText(active)).toContain('**Serial:** 5457');
+    expect(contentText(active)).not.toContain('**Serial:** 5456');
+
+    const history = await runToolContract(getAlerts, { active_only: false });
+    expect(returned(history)).toEqual(['WARK04/5457', 'WARK04/5456']);
+    expect(history.structuredContent).not.toHaveProperty('exclusions');
+    expect(contentText(history)).toContain('**Serial:** 5456');
+    expect(contentText(history)).not.toContain('**Excluded:**');
+  });
+
+  it('returns only the head of a two-extension chain, counting a predecessor already ended as continued', async () => {
+    // 5451 ended Nov 09 1800 UTC; 5452 runs to Nov 10 0600 and 5453 to 1200.
+    replay(WARK04_TWO_EXTENSION_CHAIN, '2026-11-10T03:30:00Z');
+
+    const result = await runToolContract(getAlerts, {});
+    expect(returned(result)).toEqual(['WARK04/5453']);
+    expect(result.structuredContent).toMatchObject({
+      exclusions: { continued: 2, validityElapsed: 0 },
+    });
+    expect(contentText(result)).toContain('**Excluded:** 2 continued');
+  });
+
+  it('walks a twelve-extension chain to its head, inside and past the lookback window', async () => {
+    // Just after 5169 was issued: 5168 still runs to Nov 29 2359 UTC, every earlier link has ended.
+    replay(WARK04_TWELVE_EXTENSION_CHAIN, '2025-11-29T23:57:00Z');
+
+    const wide = await runToolContract(getAlerts, { max_age_hours: 720 });
+    expect(returned(wide)).toEqual(['WARK04/5169']);
+    expect(wide.structuredContent).toMatchObject({
+      exclusions: { continued: 12, validityElapsed: 0 },
+    });
+
+    // Under the default 48 h window, the nine links issued before it with ended windows age
+    // out first, as the window always does; the three issued inside it count as continued.
+    const recent = await runToolContract(getAlerts, {});
+    expect(returned(recent)).toEqual(['WARK04/5169']);
+    expect(recent.structuredContent).toMatchObject({
+      exclusions: { agedOut: 9, continued: 3, validityElapsed: 0 },
+    });
+  });
+
+  it('keeps a predecessor excluded after the extension that shortened it has ended', async () => {
+    // 5140 is valid until Nov 06 1800 UTC; the 5139 it extends ran to Nov 07 0000.
+    replay(WARK04_SHORTENING_EXTENSION, '2025-11-06T19:00:00Z');
+
+    const result = await runToolContract(getAlerts, {});
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 0,
+      alerts: [],
+      exclusions: { continued: 1, validityElapsed: 1 },
+    });
+    expect(contentText(result)).toContain('**Excluded:** 1 continued, 1 validityElapsed');
+    expect(contentText(result)).toContain('_No active alerts._');
+  });
+
+  it('cancels the newest extension by serial and leaves its predecessors continued', async () => {
+    // 572 names serial 571 but restates the issue time of 569, the chain's first record.
+    // 571 itself runs to Jul 24 2359 UTC, so only the cancellation can remove it.
+    replay(WARPX1_CANCELLED_EXTENSION_CHAIN, '2024-07-24T12:00:00Z');
+
+    const result = await runToolContract(getAlerts, {});
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 0,
+      exclusions: { cancellationRecord: 1, cancelledBySerial: 1, continued: 2, validityElapsed: 0 },
+    });
+    expect(contentText(result)).toContain(
+      '**Excluded:** 1 cancellationRecord, 1 cancelledBySerial, 2 continued',
+    );
+  });
+
+  it('lets an extension whose predecessor has left the feed stand alone', async () => {
+    replay(WARK04_ORPHAN_EXTENSION, '2025-05-03T18:00:00Z');
+
+    const result = await runToolContract(getAlerts, {});
+    expect(returned(result)).toEqual(['WARK04/4949']);
+    expect(result.structuredContent).not.toHaveProperty('exclusions');
+    expect(contentText(result)).not.toContain('**Excluded:**');
+  });
+
+  it('leaves both candidates in place when the named serial was issued twice before the extension', async () => {
+    // WARK05 2171 went out on Jan 12 and again on Jan 16; 2172 names 2171 without saying which.
+    replay(WARK05_REUSED_SERIAL_EXTENSION, '2026-01-16T20:50:00Z');
+
+    const result = await runToolContract(getAlerts, {});
+    expect(result.structuredContent).toMatchObject({
+      alerts: [
+        { serialNumber: '2172' },
+        { serialNumber: '2171', issueDatetime: '2026-01-16T15:23:52.300Z' },
+      ],
+      exclusions: { agedOut: 1, continued: 0 },
+    });
+  });
+
+  describe('on parsed records', () => {
+    const now = '2026-11-19T02:00:00Z';
+    const extension = makeAlert({
+      serialNumber: '5457',
+      issueDatetime: '2026-11-19T01:18:16.670Z',
+      continuesSerialNumber: '5456',
+      validTo: '2026-11-19T09:00:00Z',
+    });
+    const target = (overrides: Partial<SpaceWeatherAlert> = {}) =>
+      makeAlert({
+        serialNumber: '5456',
+        issueDatetime: '2026-11-19T00:41:06.337Z',
+        validTo: '2026-11-19T03:00:00Z',
+        ...overrides,
+      });
+
+    function serve(alerts: SpaceWeatherAlert[]): void {
+      vi.setSystemTime(new Date(now));
+      mockGetSpaceWeatherService.mockReturnValue({
+        getAlerts: vi.fn().mockResolvedValue(alerts),
+      } as never);
+    }
+
+    it('excludes the unique strictly earlier same-code Warning an extension names', async () => {
+      serve([extension, target()]);
+      const result = await runToolContract(getAlerts, {});
+      expect(returned(result)).toEqual(['WARK04/5457']);
+      expect(result.structuredContent).toMatchObject({ exclusions: { continued: 1 } });
+    });
+
+    it.each([
+      ['missing', []],
+      ['ambiguous', [target(), target({ issueDatetime: '2026-11-18T22:00:00Z' })]],
+      ['same-time', [target({ issueDatetime: extension.issueDatetime })]],
+      ['later', [target({ issueDatetime: '2026-11-19T01:30:00Z' })]],
+      ['cross-code', [target({ messageCode: 'WARK05' })]],
+      ['non-Warning', [target({ productType: 'Alert' })]],
+      ['independent same-code', [target({ serialNumber: '5455' })]],
+    ] as const)('keeps an extension and any %s targets', async (_label, targets) => {
+      serve([extension, ...targets]);
+      const result = await runToolContract(getAlerts, {});
+      expect(result.structuredContent).toMatchObject({ totalCount: 1 + targets.length });
+      expect(result.structuredContent).not.toHaveProperty('exclusions');
+    });
   });
 });
 

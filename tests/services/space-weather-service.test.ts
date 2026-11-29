@@ -5,7 +5,7 @@
  */
 
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 /**
  * The signal the pass-through `withRetry` hands its one attempt, so a test can check
@@ -23,9 +23,16 @@ vi.mock('@cyanheads/mcp-ts-core/utils', () => ({
   ),
 }));
 
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { fetchWithTimeout } from '@cyanheads/mcp-ts-core/utils';
 import { kpToGScale, SpaceWeatherService } from '@/services/space-weather/space-weather-service.js';
+import type { XrayFlare } from '@/services/space-weather/types.js';
 import { SWPC_DISCUSSION } from '../fixtures/swpc-discussion.js';
+import {
+  SWPC_ATTRIBUTION_FLARES,
+  SWPC_EDITED_OTHER_EVENTS,
+  SWPC_EDITED_XRA_EVENTS,
+} from '../fixtures/swpc-edited-events.js';
 import {
   SWPC_F107_FEED,
   SWPC_PEAKLESS_FLARE,
@@ -346,8 +353,61 @@ describe('SpaceWeatherService.getAlerts', () => {
 
     expect(alerts.map((a) => a.serialNumber)).toEqual(['2249', '2250', '3711', '5387', '3712']);
     expect(alerts.map((a) => a.cancelsSerialNumber)).toEqual([null, '2249', null, null, null]);
-    expect(alerts.map((a) => a.continuesSerialNumber)).toEqual([null, null, '3710', null, null]);
+    expect(alerts.map((a) => a.continuesSerialNumber)).toEqual([null, null, '3710', '5386', null]);
     expect(alerts[1]!.cancelsOriginalIssueDatetime).toBe('2026-07-12T14:11:00Z');
+  });
+
+  it('reads an extension link only from an EXTENDED WARNING headline and its own serial line (#53)', async () => {
+    const record = (serial: string, body: string) => ({
+      product_id: 'K04W',
+      issue_datetime: '2026-11-19 01:18:16.670',
+      message: `Space Weather Message Code: WARK04\r\nSerial Number: ${serial}\r\nIssue Time: 2026 Nov 19 0118 UTC\r\n\r\n${body}`,
+    });
+    const rawAlerts = [
+      record(
+        '5457',
+        'EXTENDED WARNING: Geomagnetic K-index of 4 expected\r\nExtension to Serial Number: 5456\r\nNow Valid Until: 2026 Nov 19 0900 UTC\r\n',
+      ),
+      // The link line under any other headline names nothing.
+      record(
+        '5458',
+        'WARNING: Geomagnetic K-index of 4 expected\nExtension to Serial Number: 5457\nValid To: 2026 Nov 19 0900 UTC\n',
+      ),
+      // The headline without its link line names nothing.
+      record(
+        '5459',
+        'EXTENDED WARNING: Geomagnetic K-index of 4 expected\nNow Valid Until: 2026 Nov 19 0900 UTC\n',
+      ),
+      // Each headline pairs only with its own link label, never the other one.
+      record(
+        '5460',
+        'EXTENDED WARNING: Geomagnetic K-index of 4 expected\nContinuation of Serial Number: 5459\n',
+      ),
+      record(
+        '5461',
+        'CONTINUED ALERT: Geomagnetic K-index of 4\nExtension to Serial Number: 5460\n',
+      ),
+      // A prose mention mid-line is not the link line.
+      record(
+        '5462',
+        'EXTENDED WARNING: Geomagnetic K-index of 4 expected\nComment: see Extension to Serial Number: 5461\n',
+      ),
+    ];
+    mockFetch.mockResolvedValue(makeResponse(rawAlerts));
+
+    const alerts = await makeService().getAlerts(createMockContext() as never);
+
+    expect(alerts.map((a) => a.continuesSerialNumber)).toEqual([
+      '5456',
+      null,
+      null,
+      null,
+      null,
+      null,
+    ]);
+    // An extension is still in force: it never reads as a cancellation of what it names.
+    expect(alerts.map((a) => a.cancelled)).toEqual([false, false, false, false, false, false]);
+    expect(alerts.map((a) => a.cancelsSerialNumber)).toEqual([null, null, null, null, null, null]);
   });
 
   it('falls back to product_id parsing when message has no message-code line', async () => {
@@ -1030,6 +1090,47 @@ describe('SpaceWeatherService.getSolarRegions', () => {
     expect(regions[0]!.cFlareCount).toBe(2);
     expect(regions[0]!.mFlareCount).toBe(0);
   });
+
+  /**
+   * Issue #56 case 4: a probability SWPC left null reads null, never a 0% forecast. A
+   * published 0 is a forecast and stays 0, and a spotless region's spot count still
+   * reads 0 — those are the two `?? 0` defaults that remain.
+   */
+  it('keeps a missing probability null and every published one as published (#56)', async () => {
+    mockFetch.mockResolvedValue(
+      makeResponse([
+        {
+          observed_date: '2026-11-29',
+          region: 4585,
+          latitude: 10,
+          longitude: -34,
+          location: 'N10W34',
+          area: null,
+          spot_class: null,
+          number_spots: null,
+          mag_class: null,
+          c_xray_events: 0,
+          m_xray_events: 0,
+          x_xray_events: 0,
+          c_flare_probability: null,
+          m_flare_probability: 5,
+          x_flare_probability: 0,
+          proton_probability: 1,
+          first_date: '2026-11-28T11:05:46',
+        },
+      ]),
+    );
+
+    const [region] = await makeService().getSolarRegions(createMockContext() as never);
+
+    expect(region).toMatchObject({
+      cFlareProbability: null,
+      mFlareProbability: 5,
+      xFlareProbability: 0,
+      protonProbability: 1,
+      numberSpots: 0,
+    });
+  });
 });
 
 describe('SpaceWeatherService.getSolarWindMag (RTSW)', () => {
@@ -1110,6 +1211,10 @@ describe('SpaceWeatherService.getXrayFlux', () => {
     vi.resetAllMocks();
   });
 
+  /** One raw long-channel record as JSON text, so a bare NaN token survives to fetchFeed's repair. */
+  const record = (minute: string, flux: string) =>
+    `{"time_tag":"2026-11-29T18:${minute}:00Z","satellite":18,"flux":${flux},"energy":"0.1-0.8nm"}`;
+
   /**
    * Characterization of the mapping, written against the 7-day feed it read before
    * the 6-hour swap: the two feeds are byte-identical per record, so every assertion
@@ -1188,6 +1293,152 @@ describe('SpaceWeatherService.getXrayFlux', () => {
     expect(mockFetch.mock.calls[0]?.[0]).toBe(
       'https://services.swpc.noaa.gov/json/goes/primary/xrays-6-hour.json',
     );
+  });
+
+  /**
+   * A missing flux arrives three ways: the bare `NaN` token SWPC sometimes sends
+   * (repaired to null in `fetchFeed`, #25), an explicit null, and the -9999 fill value.
+   * The body is served verbatim so the token reaches the repair path. Zero and a
+   * negative excursion are real long-channel readings and stay.
+   */
+  it('drops a long-channel reading without a finite flux, keeping zero and negative readings', async () => {
+    mockFetch.mockResolvedValue(
+      makeRawResponse(
+        `[${[
+          record('20', '3.907213965703704e-07'),
+          record('21', '0.0'),
+          record('22', '-1e-9'),
+          record('23', 'null'),
+          record('24', '-9999'),
+          record('25', 'NaN'),
+        ].join(',')}]`,
+      ),
+    );
+
+    const xray = await makeService().getXrayFlux(createMockContext() as never);
+
+    expect(xray).toEqual([
+      {
+        timeTag: '2026-11-29T18:20:00Z',
+        satellite: 18,
+        fluxWm2: 3.907213965703704e-7,
+        energy: '0.1-0.8nm',
+      },
+      { timeTag: '2026-11-29T18:21:00Z', satellite: 18, fluxWm2: 0, energy: '0.1-0.8nm' },
+      { timeTag: '2026-11-29T18:22:00Z', satellite: 18, fluxWm2: -1e-9, energy: '0.1-0.8nm' },
+    ]);
+  });
+
+  it('returns an empty series when no long-channel reading carries a finite flux', async () => {
+    mockFetch.mockResolvedValue(
+      makeRawResponse(`[${[record('20', 'NaN'), record('21', 'null')].join(',')}]`),
+    );
+
+    expect(await makeService().getXrayFlux(createMockContext() as never)).toEqual([]);
+  });
+});
+
+describe('SpaceWeatherService.getProtonFlux', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  /** One raw feed record as JSON text, so a bare NaN token survives to fetchFeed's repair. */
+  const record = (minute: string, flux: string, energy = '>=10 MeV') =>
+    `{"time_tag":"2026-11-29T18:${minute}:00Z","satellite":18,"flux":${flux},"energy":"${energy}"}`;
+
+  it('keeps only the ≥10 MeV channel, maps each field verbatim, and preserves feed order', async () => {
+    // Records from the live 3-day feed (2026-11-29): four channels interleaved per time tag.
+    const raw = [
+      {
+        time_tag: '2026-11-29T18:15:00Z',
+        satellite: 18,
+        flux: 0.2320021241903305,
+        energy: '>=10 MeV',
+      },
+      {
+        time_tag: '2026-11-29T18:15:00Z',
+        satellite: 18,
+        flux: 0.2055484801530838,
+        energy: '>=100 MeV',
+      },
+      {
+        time_tag: '2026-11-29T18:15:00Z',
+        satellite: 18,
+        flux: 0.20787999033927917,
+        energy: '>=50 MeV',
+      },
+      {
+        time_tag: '2026-11-29T18:20:00Z',
+        satellite: 18,
+        flux: 0.32830482721328735,
+        energy: '>=10 MeV',
+      },
+      {
+        time_tag: '2026-11-29T18:20:00Z',
+        satellite: 18,
+        flux: 0.22007188200950623,
+        energy: '>=500 MeV',
+      },
+    ];
+    mockFetch.mockResolvedValue(makeResponse(raw));
+
+    const protons = await makeService().getProtonFlux(createMockContext() as never);
+
+    expect(protons).toEqual([
+      {
+        timeTag: '2026-11-29T18:15:00Z',
+        satellite: 18,
+        fluxPfu: 0.2320021241903305,
+        energy: '>=10 MeV',
+      },
+      {
+        timeTag: '2026-11-29T18:20:00Z',
+        satellite: 18,
+        fluxPfu: 0.32830482721328735,
+        energy: '>=10 MeV',
+      },
+    ]);
+    expect(mockFetch.mock.calls[0]?.[0]).toBe(
+      'https://services.swpc.noaa.gov/json/goes/primary/integral-protons-plot-3-day.json',
+    );
+  });
+
+  /**
+   * Issue #56 case 2: a `NaN` token after a finite reading. The newest record is the one
+   * without a flux, so the series must end on the finite one before it. Null and the
+   * -9999 fill value are skipped the same way; zero is a real reading and stays.
+   */
+  it('drops a ≥10 MeV record without a finite flux, so the series ends on the newest finite one (#56)', async () => {
+    mockFetch.mockResolvedValue(
+      makeRawResponse(
+        `[${[
+          record('05', '0'),
+          record('10', '-9999'),
+          record('15', 'null'),
+          record('20', '0.27'),
+          record('20', '0.2', '>=50 MeV'),
+          record('25', 'NaN'),
+        ].join(',')}]`,
+      ),
+    );
+
+    const protons = await makeService().getProtonFlux(createMockContext() as never);
+
+    expect(protons).toEqual([
+      { timeTag: '2026-11-29T18:05:00Z', satellite: 18, fluxPfu: 0, energy: '>=10 MeV' },
+      { timeTag: '2026-11-29T18:20:00Z', satellite: 18, fluxPfu: 0.27, energy: '>=10 MeV' },
+    ]);
+  });
+
+  it('returns an empty series when no ≥10 MeV record carries a finite flux (#56)', async () => {
+    mockFetch.mockResolvedValue(
+      makeRawResponse(
+        `[${[record('20', 'null'), record('25', 'NaN'), record('25', '0.2', '>=50 MeV')].join(',')}]`,
+      ),
+    );
+
+    expect(await makeService().getProtonFlux(createMockContext() as never)).toEqual([]);
   });
 });
 
@@ -1444,6 +1695,72 @@ describe('SpaceWeatherService Kp feeds (timeTag normalization #13)', () => {
     expect(fc[1]!.timeTag).toBe('2026-06-28T06:00:00Z');
     expect(fc.every((f) => f.timeTag.endsWith('Z'))).toBe(true);
   });
+
+  /** Every spelling of a Kp the feeds carry without a value; undefined drops the key. */
+  const NO_VALUE_KP: [spelling: string, json: string | undefined][] = [
+    ['null', 'null'],
+    ['an absent key', undefined],
+    ['a bare NaN token', 'NaN'],
+    ['an unparseable string', '"n/a"'],
+    ['an empty string', '""'],
+    ['the -9999 fill', '-9999'],
+  ];
+  /** One raw feed row as JSON text, so a bare NaN token survives to fetchFeed's repair. */
+  const kpRow = (key: 'Kp' | 'kp', json: string | undefined, rest: string): string =>
+    `[{"time_tag":"2026-06-23T03:00:00",${json === undefined ? '' : `"${key}":${json},`}${rest}}]`;
+
+  it.each(NO_VALUE_KP)(
+    'keeps an observed bin whose Kp is %s, with no value (#55)',
+    async (_s, json) => {
+      mockFetch.mockResolvedValue(
+        makeRawResponse(kpRow('Kp', json, '"a_running":5,"station_count":8')),
+      );
+
+      const obs = await makeService().getKpObserved(createMockContext() as never);
+
+      expect(obs).toEqual([
+        {
+          timeTag: '2026-06-23T03:00:00Z',
+          kp: null,
+          gScale: null,
+          auroraLatitude: null,
+          aRunning: 5,
+          stationCount: 8,
+        },
+      ]);
+    },
+  );
+
+  it.each(NO_VALUE_KP)(
+    'keeps a forecast bin whose kp is %s, with no value (#55)',
+    async (_s, json) => {
+      mockFetch.mockResolvedValue(
+        makeRawResponse(kpRow('kp', json, '"observed":"predicted","noaa_scale":null')),
+      );
+
+      const fc = await makeService().getKpForecast(createMockContext() as never);
+
+      expect(fc).toEqual([
+        { timeTag: '2026-06-23T03:00:00Z', kp: null, observed: 'predicted', noaaScale: null },
+      ]);
+    },
+  );
+
+  it('reads a measured Kp 0 and a numeric-string Kp as values (#55)', async () => {
+    mockFetch.mockResolvedValue(
+      makeResponse([
+        { time_tag: '2026-06-23T00:00:00', Kp: 0, a_running: 0, station_count: 8 },
+        { time_tag: '2026-06-23T03:00:00', Kp: '4.67', a_running: 27, station_count: 8 },
+      ]),
+    );
+
+    const obs = await makeService().getKpObserved(createMockContext() as never);
+
+    expect(obs.map(({ kp, gScale, auroraLatitude }) => ({ kp, gScale, auroraLatitude }))).toEqual([
+      { kp: 0, gScale: 0, auroraLatitude: 'No significant aurora expected at mid-latitudes' },
+      { kp: 4.67, gScale: 1, auroraLatitude: 'Aurora possible to ~60° geomagnetic latitude' },
+    ]);
+  });
 });
 
 describe('SpaceWeatherService User-Agent (#15)', () => {
@@ -1551,15 +1868,63 @@ describe('SpaceWeatherService.getSolarProbabilities (#16)', () => {
       86_400_000,
     );
   });
+
+  /**
+   * Issue #56 case 3: a null day-one C column and no day-two or day-three columns at
+   * all. Each missing value reads null under both names, never a 0% forecast; the
+   * published values, a 0 among them, pass through unchanged.
+   */
+  it('keeps a missing probability null under both names, and an unpublished day null throughout (#56)', async () => {
+    mockFetch.mockResolvedValue(
+      makeResponse([
+        {
+          date: '2026-11-29T00:00:00',
+          c_class_1_day: null,
+          m_class_1_day: 5,
+          x_class_1_day: 0,
+          '10mev_protons_1_day': 1,
+        },
+      ]),
+    );
+
+    const probs = await makeService().getSolarProbabilities(createMockContext() as never);
+
+    const unpublished = {
+      cClass1Day: null,
+      cClassProbability: null,
+      mClass1Day: null,
+      mClassProbability: null,
+      xClass1Day: null,
+      xClassProbability: null,
+      protons1Day: null,
+      protonEventProbability: null,
+    };
+    expect(probs).toEqual([
+      {
+        date: '2026-11-29T00:00:00.000Z',
+        cClass1Day: null,
+        cClassProbability: null,
+        mClass1Day: 5,
+        mClassProbability: 5,
+        xClass1Day: 0,
+        xClassProbability: 0,
+        protons1Day: 1,
+        protonEventProbability: 1,
+      },
+      { date: '2026-11-30T00:00:00.000Z', ...unpublished },
+      { date: '2026-12-01T00:00:00.000Z', ...unpublished },
+    ]);
+  });
 });
 
+/**
+ * These cases run in America/Los_Angeles, which vitest.config.ts pins for every
+ * worker; `vi.stubEnv('TZ')` cannot switch a Bun `threads` worker's zone, so the
+ * suite runs no case in any other zone.
+ */
 describe('SpaceWeatherService.getSolarProbabilities DST safety (#22)', () => {
   beforeEach(() => {
     vi.resetAllMocks();
-  });
-
-  afterEach(() => {
-    vi.unstubAllEnvs();
   });
 
   /** Minimal feed row — only `date` and the day-one columns matter to these cases. */
@@ -1583,16 +1948,21 @@ describe('SpaceWeatherService.getSolarProbabilities DST safety (#22)', () => {
     ];
   }
 
-  async function datesFor(tz: string, feedDate: string): Promise<string[]> {
-    vi.stubEnv('TZ', tz);
+  async function datesFor(feedDate: string): Promise<string[]> {
     mockFetch.mockResolvedValue(makeResponse(makeProbsFeed(feedDate)));
     const probs = await makeService().getSolarProbabilities(createMockContext() as never);
     return probs.map((p) => p.date);
   }
 
+  it('runs in a DST-observing zone, pinned in vitest.config.ts', () => {
+    expect(Intl.DateTimeFormat().resolvedOptions().timeZone).toBe('America/Los_Angeles');
+    expect(new Date('2026-01-15T12:00:00Z').getTimezoneOffset()).toBe(480); // PST
+    expect(new Date('2026-07-15T12:00:00Z').getTimezoneOffset()).toBe(420); // PDT
+  });
+
   it('emits three midnight-UTC days across a spring-forward transition in a DST-observing zone', async () => {
     // 2026-03-08 is the US spring-forward date; the 3-day window spans it.
-    expect(await datesFor('America/Los_Angeles', '2026-03-07T00:00:00')).toEqual([
+    expect(await datesFor('2026-03-07T00:00:00')).toEqual([
       '2026-03-07T00:00:00.000Z',
       '2026-03-08T00:00:00.000Z',
       '2026-03-09T00:00:00.000Z',
@@ -1601,37 +1971,11 @@ describe('SpaceWeatherService.getSolarProbabilities DST safety (#22)', () => {
 
   it('emits three midnight-UTC days across a fall-back transition in a DST-observing zone', async () => {
     // 2026-11-01 is the US fall-back date.
-    expect(await datesFor('America/Los_Angeles', '2026-11-01T00:00:00')).toEqual([
+    expect(await datesFor('2026-11-01T00:00:00')).toEqual([
       '2026-11-01T00:00:00.000Z',
       '2026-11-02T00:00:00.000Z',
       '2026-11-03T00:00:00.000Z',
     ]);
-  });
-
-  it('emits the same dates under UTC as under a DST-observing zone (baseline regression)', async () => {
-    const utcSpring = await datesFor('UTC', '2026-03-07T00:00:00');
-    const utcFall = await datesFor('UTC', '2026-11-01T00:00:00');
-
-    expect(utcSpring).toEqual([
-      '2026-03-07T00:00:00.000Z',
-      '2026-03-08T00:00:00.000Z',
-      '2026-03-09T00:00:00.000Z',
-    ]);
-    expect(utcFall).toEqual([
-      '2026-11-01T00:00:00.000Z',
-      '2026-11-02T00:00:00.000Z',
-      '2026-11-03T00:00:00.000Z',
-    ]);
-  });
-
-  it('holds the day-0-is-the-feed-row-date and distinct-calendar-day invariants in a southern-hemisphere DST zone', async () => {
-    // Sydney shifts the opposite way from Los Angeles; both must produce the same UTC days.
-    const dates = await datesFor('Australia/Sydney', '2026-04-04T00:00:00');
-
-    expect(dates).toHaveLength(3);
-    expect(dates[0]).toBe('2026-04-04T00:00:00.000Z'); // never the feed date plus one
-    expect(new Set(dates.map((d) => d.slice(0, 10))).size).toBe(3); // no duplicated calendar day
-    expect(dates.every((d) => d.endsWith('T00:00:00.000Z'))).toBe(true);
   });
 });
 
@@ -1847,6 +2191,106 @@ describe('SpaceWeatherService.getNoaaScales normalization', () => {
 
     expect(yesterday?.R.scale).toBeNull();
     expect(yesterday?.R.text).toBeNull();
+  });
+
+  /**
+   * Key "-1" levels are supplementary: a Scale that is not a whole number 0–5 — the
+   * check key "0" applies — is an unissued level, never a level or a feed failure, and
+   * an unissued level carries no descriptor (#57).
+   */
+  it.each([
+    ['a fractional string', '2.5'],
+    ['an out-of-range string', '7'],
+    ['a non-numeric string', 'bad'],
+    ['an empty string', ''],
+    ['a fractional number', 1.5],
+    ['a negative number', -1],
+    ['an absent field', undefined],
+  ])('reads %s key "-1" scale as unissued beside the issued levels (#57)', async (_name, scale) => {
+    mockFetch.mockResolvedValue(
+      makeResponse({
+        '-1': {
+          DateStamp: '2026-11-28',
+          TimeStamp: '17:53:00',
+          R: { Scale: scale, Text: 'moderate', MinorProb: null, MajorProb: null },
+          S: { Scale: '0', Text: 'none', Prob: null },
+          G: { Scale: ' 2e0 ', Text: 'moderate' },
+        },
+        '0': {
+          DateStamp: '2026-11-29',
+          TimeStamp: '17:53:00',
+          R: { Scale: '0', Text: 'none', MinorProb: null, MajorProb: null },
+          S: { Scale: '0', Text: 'none', Prob: null },
+          G: { Scale: '0', Text: 'none' },
+        },
+      }),
+    );
+
+    const { yesterday } = await makeService().getNoaaScales(createMockContext() as never);
+
+    expect(yesterday?.R).toEqual({
+      category: 'R',
+      scale: null,
+      text: null,
+      minorProb: null,
+      majorProb: null,
+    });
+    // A whole number in a decimal spelling is still a level, and an issued 0 stays 0.
+    expect(yesterday?.G).toMatchObject({ scale: 2, text: 'moderate' });
+    expect(yesterday?.S).toMatchObject({ scale: 0, text: 'none' });
+  });
+
+  /**
+   * Forecast R/S levels pass the same whole-number 0–5 check. One that fails it is an
+   * unissued level with its probabilities intact — where a malformed forecast G fails
+   * the call — rather than a fractional or out-of-range level.
+   */
+  it('reads a forecast R/S scale that is not a whole number 0–5 as unissued', async () => {
+    mockFetch.mockResolvedValue(
+      makeResponse({
+        '0': {
+          DateStamp: '2026-09-17',
+          TimeStamp: '17:13:00',
+          R: { Scale: '0', Text: 'none', MinorProb: null, MajorProb: null },
+          S: { Scale: '0', Text: 'none', Prob: null },
+          G: { Scale: '0', Text: 'none' },
+        },
+        '1': {
+          DateStamp: '2026-09-17',
+          TimeStamp: '17:13:00',
+          R: { Scale: '2.5', Text: 'moderate', MinorProb: '5', MajorProb: '1' },
+          S: { Scale: 7, Text: 'extreme', Prob: '1' },
+          G: { Scale: '1', Text: 'minor' },
+        },
+        '2': {
+          DateStamp: '2026-09-18',
+          TimeStamp: '00:00:00',
+          R: { Scale: '1', Text: 'minor', MinorProb: '30', MajorProb: '5' },
+          S: { Scale: 0, Text: 'none', Prob: '1' },
+          G: { Scale: '0', Text: 'none' },
+        },
+      }),
+    );
+
+    const { forecast } = await makeService().getNoaaScales(createMockContext() as never);
+
+    expect(forecast[0]!.R).toEqual({
+      category: 'R',
+      scale: null,
+      text: null,
+      minorProb: 5,
+      majorProb: 1,
+    });
+    expect(forecast[0]!.S).toEqual({
+      category: 'S',
+      scale: null,
+      text: null,
+      minorProb: 1,
+      majorProb: null,
+    });
+    // A whole-number forecast R/S level is still issued.
+    expect(forecast[1]!.R).toMatchObject({ scale: 1, text: 'minor', minorProb: 30, majorProb: 5 });
+    expect(forecast[1]!.S).toMatchObject({ scale: 0, text: 'none', minorProb: 1 });
   });
 
   /**
@@ -2259,5 +2703,255 @@ describe('SpaceWeatherService.fetchFeed body handling (#25)', () => {
     ).rejects.toMatchObject({
       message: expect.stringContaining('SWPC feed returned HTML instead of JSON'),
     });
+  });
+});
+
+/**
+ * Flare source-region attribution (#60): the edited-events fetch, its XRA index, and the
+ * result the handler branches on. Matches run against verbatim records of both feeds;
+ * the real retry ladder, deadline, and wire shape are covered in
+ * tests/services/feed-failure-contract.test.ts.
+ */
+describe('SpaceWeatherService.getFlareSourceRegions (#60)', () => {
+  const EDITED_PATH = '/json/edited_events.json';
+
+  type LoggedCall = { level: string; msg: string; data?: unknown };
+
+  /** The edited G18 record for the 2026-11-27 18:41 C3.9 flare (Region 4584). */
+  const G18_C39 = SWPC_EDITED_XRA_EVENTS.find(
+    (r) => r.observatory === 'G18' && r.begin_datetime === '2026-11-27T18:41:00',
+  )!;
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  /** The fixture flares as the service's own flare mapping emits them. */
+  async function fixtureFlares(): Promise<XrayFlare[]> {
+    mockFetch.mockResolvedValueOnce(makeResponse(SWPC_ATTRIBUTION_FLARES));
+    return makeService().getXrayFlares(createMockContext() as never);
+  }
+
+  /** Serve `events` as the edited-events feed and return the lookup it yields. */
+  async function lookupFrom(events: unknown) {
+    mockFetch.mockResolvedValueOnce(makeResponse(events));
+    const result = await makeService().getFlareSourceRegions(createMockContext() as never);
+    if (result.status !== 'available') {
+      throw new Error(`Expected an available lookup, got ${JSON.stringify(result)}`);
+    }
+    return result.regionOf;
+  }
+
+  /** A flare reduced to the two fields attribution reads. */
+  const flare = (satellite: number, beginTime: string) => ({ satellite, beginTime });
+
+  function warningsOf(ctx: unknown): LoggedCall[] {
+    return (ctx as { log: { calls: LoggedCall[] } }).log.calls.filter(
+      (call) => call.level === 'warning',
+    );
+  }
+
+  it('requests the edited-events feed', async () => {
+    mockFetch.mockResolvedValue(makeResponse([]));
+
+    await makeService().getFlareSourceRegions(createMockContext() as never);
+
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(mockFetch.mock.calls[0]?.[0]).toBe(`https://services.swpc.noaa.gov${EDITED_PATH}`);
+  });
+
+  it("credits each flare with the region its own satellite's edited XRA record names", async () => {
+    const flares = await fixtureFlares();
+    const regionOf = await lookupFrom([...SWPC_EDITED_XRA_EVENTS, ...SWPC_EDITED_OTHER_EVENTS]);
+
+    expect(Object.fromEntries(flares.map((f) => [f.beginTime, regionOf(f)]))).toEqual({
+      '2026-11-27T10:48:00Z': { status: 'unassigned' },
+      '2026-11-27T16:19:00Z': { status: 'assigned', region: 4583 },
+      '2026-11-27T16:28:00Z': { status: 'assigned', region: 4583 },
+      '2026-11-27T18:06:00Z': { status: 'assigned', region: 4584 },
+      '2026-11-27T18:41:00Z': { status: 'assigned', region: 4584 },
+      '2026-11-29T02:52:00Z': { status: 'unassigned' },
+      // Its edited records are left out of the fixture: a flare SWPC has not edited yet.
+      '2026-11-29T05:49:00Z': { status: 'not_yet_edited' },
+    });
+  });
+
+  it('reads every flare as not_yet_edited, never unassigned, against an empty feed', async () => {
+    const flares = await fixtureFlares();
+    const regionOf = await lookupFrom([]);
+
+    expect(new Set(flares.map((f) => regionOf(f).status))).toEqual(new Set(['not_yet_edited']));
+  });
+
+  it('never matches a record from the other GOES satellite', async () => {
+    // Without its own GOES-18 record, the 18:41 flare must not take the GOES-19 twin's
+    // region, even though that record begins in the same minute.
+    const regionOf = await lookupFrom(SWPC_EDITED_XRA_EVENTS.filter((r) => r !== G18_C39));
+
+    expect(regionOf(flare(18, '2026-11-27T18:41:00Z'))).toEqual({ status: 'not_yet_edited' });
+    expect(regionOf(flare(19, '2026-11-27T18:41:00Z'))).toEqual({
+      status: 'assigned',
+      region: 4584,
+    });
+    // GOES-19 records the 18:06 onset at 18:05 and the 02:52 onset at 02:54.
+    expect(regionOf(flare(19, '2026-11-27T18:05:00Z'))).toEqual({
+      status: 'assigned',
+      region: 4584,
+    });
+    expect(regionOf(flare(18, '2026-11-27T18:05:00Z'))).toEqual({ status: 'not_yet_edited' });
+    expect(regionOf(flare(19, '2026-11-29T02:52:00Z'))).toEqual({ status: 'not_yet_edited' });
+  });
+
+  it('matches the UTC minute of a Z-less begin_datetime in a non-UTC process zone, seconds ignored', async () => {
+    // The suite runs in America/Los_Angeles; a Date parse of the Z-less tag would read it
+    // as local time and shift every key by the zone offset.
+    expect(new Date('2026-11-27T18:41:00').getTime()).not.toBe(Date.parse('2026-11-27T18:41:00Z'));
+    const regionOf = await lookupFrom([
+      { ...G18_C39, begin_datetime: '2026-11-27T18:41:59' },
+      { ...G18_C39, begin_datetime: '2026-11-27 16:19:00', region: 4583 },
+    ]);
+
+    expect(regionOf(flare(18, '2026-11-27T18:41:00Z'))).toEqual({
+      status: 'assigned',
+      region: 4584,
+    });
+    expect(regionOf(flare(18, '2026-11-27T18:42:00Z'))).toEqual({ status: 'not_yet_edited' });
+    expect(regionOf(flare(18, '2026-11-27T16:19:00Z'))).toEqual({
+      status: 'assigned',
+      region: 4583,
+    });
+  });
+
+  it.each([
+    { second: 4584, expected: { status: 'assigned', region: 4584 } },
+    { second: 4583, expected: { status: 'unassigned' } },
+    { second: null, expected: { status: 'unassigned' } },
+  ])(
+    'reads a second record at the same key with region $second as $expected.status',
+    async ({ second, expected }) => {
+      const regionOf = await lookupFrom([G18_C39, { ...G18_C39, region: second }]);
+
+      expect(regionOf(flare(18, '2026-11-27T18:41:00Z'))).toEqual(expected);
+    },
+  );
+
+  it('reads only XRA records, whatever another event type carries at the same key', async () => {
+    const [sweep, opticalFlare] = SWPC_EDITED_OTHER_EVENTS;
+    const regionOf = await lookupFrom([
+      G18_C39,
+      { ...sweep, observatory: 'G18', begin_datetime: '2026-11-27T18:41:00', region: 9999 },
+      { ...opticalFlare, observatory: 'G18', begin_datetime: '2026-11-29T05:49:00', region: 4599 },
+    ]);
+
+    expect(regionOf(flare(18, '2026-11-27T18:41:00Z'))).toEqual({
+      status: 'assigned',
+      region: 4584,
+    });
+    expect(regionOf(flare(18, '2026-11-29T05:49:00Z'))).toEqual({ status: 'not_yet_edited' });
+  });
+
+  const DEGRADES: { failure: string; serve: () => void; reason: string }[] = [
+    {
+      failure: 'a 503',
+      serve: () =>
+        mockFetch.mockRejectedValue(
+          new McpError(JsonRpcErrorCode.ServiceUnavailable, 'Status: 503', { status: 503 }),
+        ),
+      reason: 'feed_unavailable',
+    },
+    {
+      failure: 'a network error',
+      serve: () => mockFetch.mockRejectedValue(new TypeError('fetch failed')),
+      reason: 'feed_unavailable',
+    },
+    {
+      failure: 'an HTML page',
+      serve: () => mockFetch.mockResolvedValue(makeRawResponse('<!DOCTYPE html><html></html>')),
+      reason: 'feed_unavailable',
+    },
+    {
+      failure: 'unparseable JSON',
+      serve: () => mockFetch.mockResolvedValue(makeRawResponse('[{"type":"XRA",')),
+      reason: 'feed_unavailable',
+    },
+    {
+      failure: 'a 404',
+      serve: () =>
+        mockFetch.mockRejectedValue(
+          new McpError(JsonRpcErrorCode.NotFound, 'Status: 404', { status: 404 }),
+        ),
+      reason: 'feed_moved',
+    },
+    {
+      failure: 'a body that is not an array',
+      serve: () => mockFetch.mockResolvedValue(makeResponse({ events: SWPC_EDITED_XRA_EVENTS })),
+      reason: 'feed_moved',
+    },
+    {
+      failure: 'a record that is not an object',
+      serve: () => mockFetch.mockResolvedValue(makeResponse([G18_C39, null])),
+      reason: 'feed_moved',
+    },
+    {
+      failure: 'a record with no type',
+      serve: () => mockFetch.mockResolvedValue(makeResponse([{ ...G18_C39, type: undefined }])),
+      reason: 'feed_moved',
+    },
+    {
+      failure: 'an XRA region given as a string',
+      serve: () => mockFetch.mockResolvedValue(makeResponse([{ ...G18_C39, region: '4584' }])),
+      reason: 'feed_moved',
+    },
+    {
+      failure: 'a fractional XRA region',
+      serve: () => mockFetch.mockResolvedValue(makeResponse([{ ...G18_C39, region: 4584.5 }])),
+      reason: 'feed_moved',
+    },
+    {
+      failure: 'an XRA record with no observatory',
+      serve: () =>
+        mockFetch.mockResolvedValue(makeResponse([{ ...G18_C39, observatory: undefined }])),
+      reason: 'feed_moved',
+    },
+    {
+      failure: 'an XRA begin_datetime that is not a time',
+      serve: () => mockFetch.mockResolvedValue(makeResponse([{ ...G18_C39, begin_datetime: '' }])),
+      reason: 'feed_moved',
+    },
+    {
+      failure: 'a malformed XRA record after well-formed ones',
+      serve: () =>
+        mockFetch.mockResolvedValue(
+          makeResponse([...SWPC_EDITED_XRA_EVENTS, { ...G18_C39, begin_datetime: null }]),
+        ),
+      reason: 'feed_moved',
+    },
+  ];
+
+  it.each(DEGRADES)(
+    'resolves as unavailable with $reason on $failure, and logs a warning',
+    async ({ serve, reason }) => {
+      serve();
+      const ctx = createMockContext();
+
+      const result = await makeService().getFlareSourceRegions(ctx as never);
+
+      expect(result).toEqual({ status: 'unavailable', reason });
+      const warnings = warningsOf(ctx);
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]!.data).toMatchObject({ path: EDITED_PATH, reason });
+    },
+  );
+
+  it('rethrows a caller cancellation instead of resolving as unavailable', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    mockFetch.mockRejectedValue(controller.signal.reason);
+    const ctx = createMockContext({ signal: controller.signal });
+
+    await expect(makeService().getFlareSourceRegions(ctx as never)).rejects.toBe(
+      controller.signal.reason,
+    );
+    expect(warningsOf(ctx)).toHaveLength(0);
   });
 });

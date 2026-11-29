@@ -6,7 +6,7 @@
  * @module services/space-weather/space-weather-service
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import { type Context, z } from '@cyanheads/mcp-ts-core';
 import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
@@ -14,6 +14,7 @@ import { fetchWithTimeout, type RequestContext, withRetry } from '@cyanheads/mcp
 import type {
   AuroraForecastData,
   F107Observation,
+  FlareRegionAttribution,
   ForecastDiscussion,
   KpForecast,
   KpObservation,
@@ -92,16 +93,19 @@ export interface AuroraBand {
 }
 
 /**
- * Aurora reachability by geomagnetic latitude, keyed on NOAA G level, ordered
+ * Typical aurora reach by geomagnetic latitude, keyed on NOAA G level, ordered
  * poleward-first. The single table for the whole server: aurora-latitude guidance
  * on the Kp tools and the Kp threshold the aurora tool reports for a location both
  * read it, so the two can no longer state different thresholds for one place.
  *
- * Latitudes for G2–G5 are the NOAA scales page figures. The 60° G1 row is this
+ * Latitudes for G2–G5 are the NOAA scales page figures, which give where each
+ * level's aurora is typically seen, not hard limits. The 60° G1 row is this
  * server's interpolation between that page's G2 row and the oval edge — the page
  * states no G1 latitude. The 65° row is not a storm level at all: it is the
  * quiet-time equatorward edge of the auroral oval, where aurora needs no elevated
- * Kp. Below the 40° G5 row no level on the scale reaches.
+ * Kp. Below the 40° G5 row the table assigns no level: that lies beyond the typical
+ * G5 band, though an exceptional storm has carried aurora well past it (Puerto Rico,
+ * 27° magnetic latitude, May 2024).
  *
  * Each Kp floor is its level's "minus" third — the value at which SWPC starts the
  * level, per {@link kpToGScale} — except G5, which begins at a whole Kp 9.
@@ -117,7 +121,7 @@ export const AURORA_BANDS: readonly AuroraBand[] = [
 
 /**
  * Resolve the aurora band a geomagnetic latitude sits in, north or south. Returns
- * null equatorward of the 40° G5 edge, where no NOAA storm level reaches.
+ * null equatorward of the 40° G5 edge, beyond the typical G5 band.
  */
 export function auroraBandForGeomagneticLatitude(geomagneticLatitude: number): AuroraBand | null {
   const abs = Math.abs(geomagneticLatitude);
@@ -174,10 +178,13 @@ type FeedFailureReason = 'feed_unavailable' | 'feed_moved';
  * calling tool's contract, `path` names the feed on every class (an HTTP-origin error
  * carries a status but no path of its own), and `data` from the underlying rejection is
  * preserved so `status`, `statusText`, `retryAfter`, `retryAttempts`, and `available`
- * survive.
+ * survive. Its `recovery` is the exception: the framework's own hints (a redirect loop's,
+ * an `invalid_url`'s) tell the caller to change a request URL these tools never take, and
+ * a hint on the error outranks the contract's, so it would replace the one the caller can
+ * act on.
  *
- * Both reasons map to `ServiceUnavailable`: the failure is upstream, and no 4xx from
- * these keyless feeds can be caused by caller input. `feed_moved` also carries
+ * Both reasons map to `ServiceUnavailable`: the failure is upstream, and no 3xx or 4xx
+ * from these keyless feeds can be caused by caller input. `feed_moved` also carries
  * `retryable: false`, so a caller — or any outer retry — can see that re-attempting a
  * path SWPC no longer serves cannot succeed.
  */
@@ -188,11 +195,12 @@ function feedFailure(
   data?: Record<string, unknown>,
   cause?: unknown,
 ): McpError {
+  const { recovery: _upstreamRecovery, ...upstream } = data ?? {};
   return new McpError(
     JsonRpcErrorCode.ServiceUnavailable,
     message,
     {
-      ...data,
+      ...upstream,
       ...(reason === 'feed_moved' ? { retryable: false } : {}),
       path,
       reason,
@@ -202,8 +210,10 @@ function feedFailure(
 }
 
 /**
- * The codes the framework's retry predicate treats as transient, so a rejection
- * carrying one has already been through all four attempts.
+ * The codes the framework's retry predicate treats as transient — the ones `withRetry`
+ * re-attempts unless the rejection carries `data.retryable: false`. A rejection carrying
+ * any other code, or that flag, failed on its first attempt, and re-sending the request
+ * gets the same answer.
  */
 const RETRIED_CODES: ReadonlySet<JsonRpcErrorCode> = new Set([
   JsonRpcErrorCode.ServiceUnavailable,
@@ -215,24 +225,31 @@ const RETRIED_CODES: ReadonlySet<JsonRpcErrorCode> = new Set([
  * Which reason an upstream rejection belongs to, or null when it is not a feed failure
  * at all and must pass through untouched.
  *
- * A 4xx the framework treats as permanent means the feed path itself no longer resolves
- * — these tools take no upstream identifier, so nothing a caller sent can produce one
- * (#21 was SWPC deleting a feed outright). Keying on the retry verdict rather than the
- * status range alone is what keeps `feed_moved` synonymous with "failed on the first
- * attempt": a 408 or 425 is a 4xx the framework classifies as `Timeout` and retries, so
- * it belongs with the transient set. Everything else — 5xx, 429, network error, client
- * deadline, the ladder's {@link RETRY_DEADLINE_MS} expiring (a `Timeout` carrying
- * `retry_deadline_exceeded` and no status), unparseable or HTML body — clears on its own
- * and stays retryable.
+ * An `McpError` the framework does not retry — a code outside the transient set, or
+ * `data.retryable: false` — failed on its first attempt and will fail the same way on
+ * the next, so it is `feed_moved`. That covers a 4xx the framework treats as permanent
+ * — the feed path itself no longer resolves, and these tools take no upstream
+ * identifier, so nothing a caller sent can produce one (#21 was SWPC deleting a feed
+ * outright) — a redirect the client cannot follow: a 300 or 304, or a redirect status
+ * with no `Location` (each `InvalidRequest`), and a `Location` onto a non-HTTP target or
+ * a chain past `fetchWithTimeout`'s hop limit (each `ValidationError`) — and a 501,
+ * which keeps `ServiceUnavailable` but is the one status the framework flags
+ * `retryable: false`, since the upstream declares the method absent. Keying on the
+ * retry verdict rather than a status range is what keeps `feed_moved` synonymous with
+ * "failed on the first attempt": a 408 or 425 is a 4xx the framework classifies as
+ * `Timeout` and retries, so it belongs with the transient set. Everything else — any
+ * other 5xx, 429, network error, client deadline, the
+ * ladder's {@link RETRY_DEADLINE_MS} expiring (a `Timeout` carrying
+ * `retry_deadline_exceeded` and no status), unparseable or HTML body, and a throw that
+ * is no `McpError`, which the framework also retries — clears on its own and stays
+ * retryable.
  */
 function feedFailureReason(error: unknown): FeedFailureReason | null {
-  if (error instanceof McpError) {
-    if (error.code === JsonRpcErrorCode.RequestCancelled) return null;
-    const status = error.data?.status;
-    const permanentStatus = typeof status === 'number' && status >= 400 && status < 500;
-    if (permanentStatus && !RETRIED_CODES.has(error.code)) return 'feed_moved';
-  }
-  return 'feed_unavailable';
+  if (!(error instanceof McpError)) return 'feed_unavailable';
+  if (error.code === JsonRpcErrorCode.RequestCancelled) return null;
+  return RETRIED_CODES.has(error.code) && error.data?.retryable !== false
+    ? 'feed_unavailable'
+    : 'feed_moved';
 }
 
 /** Matches a body whose first markup is an HTML document rather than feed content. */
@@ -369,6 +386,18 @@ function parseNum(s: string | number | null | undefined): number | null {
 
 /** A complete decimal value, including the signed and scientific spellings accepted by parseFloat. */
 const DECIMAL_SCALE_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/**
+ * A NOAA scale level: a whole number 0–5, as a JSON number or a complete decimal
+ * string. Null for any other `Scale` value, null and absent included.
+ */
+function scaleLevel(value: unknown): number | null {
+  const level =
+    typeof value === 'string' && DECIMAL_SCALE_RE.test(value.trim()) ? Number(value) : value;
+  return typeof level === 'number' && Number.isInteger(level) && level >= 0 && level <= 5
+    ? level
+    : null;
+}
 
 /**
  * Normalize a SWPC time tag string to explicit ISO 8601 UTC (always ends in 'Z').
@@ -585,9 +614,22 @@ const SERIAL_RE = /^Serial\s+Number:\s*(\S+)/im;
 /** Matches the serial a cancellation names as its target. */
 const CANCEL_SERIAL_RE = /^Cancel\s+Serial\s+Number:\s*(\S+)/im;
 
-/** Only a continuation headline and its dedicated serial line establish the link. */
+/**
+ * A record names the predecessor it replaces only through a headline and that headline's
+ * own serial line: an Alert continuation, or a Warning extension. Either line under any
+ * other headline, the other link's headline included, establishes nothing.
+ */
 const CONTINUED_ALERT_RE = /^CONTINUED[ \t]+ALERT:/im;
 const CONTINUED_SERIAL_RE = /^Continuation[ \t]+of[ \t]+Serial[ \t]+Number:[ \t]*(\S+)/im;
+const EXTENDED_WARNING_RE = /^EXTENDED[ \t]+WARNING:/im;
+const EXTENDED_SERIAL_RE = /^Extension[ \t]+to[ \t]+Serial[ \t]+Number:[ \t]*(\S+)/im;
+
+/** The serial of the predecessor a continuation or extension names; null for any other record. */
+function parseContinuesSerial(message: string): string | null {
+  if (CONTINUED_ALERT_RE.test(message)) return message.match(CONTINUED_SERIAL_RE)?.[1] ?? null;
+  if (EXTENDED_WARNING_RE.test(message)) return message.match(EXTENDED_SERIAL_RE)?.[1] ?? null;
+  return null;
+}
 
 /**
  * Matches the issue time a cancellation restates for its target. Only a cancellation
@@ -766,15 +808,16 @@ interface RawScalesPeriod {
   TimeStamp: string;
 }
 
+/** A bin can arrive with its Kp absent, null, or a bare `NaN` (repaired to null). */
 interface RawKpObserved {
   a_running: number | string | null;
-  Kp: number | string;
+  Kp?: number | string | null;
   station_count: number | string | null;
   time_tag: string;
 }
 
 interface RawKpForecast {
-  kp: number | string;
+  kp?: number | string | null;
   noaa_scale: string | null;
   observed: string;
   time_tag: string;
@@ -817,9 +860,13 @@ interface RawRtswMag {
   time_tag: string;
 }
 
+/**
+ * One record of the GOES X-ray flux feed. `flux` reads null when SWPC sent a bare `NaN`
+ * token, which `fetchFeed` repairs to null (#25).
+ */
 interface RawXrayFlux {
   energy: string;
-  flux: number;
+  flux: number | null;
   observed_flux: number;
   satellite: number;
   time_tag: string;
@@ -846,6 +893,41 @@ interface RawXrayFlare {
 }
 
 /**
+ * An edited-events `begin_datetime` down to its minute: a date, then a T- or
+ * space-separated `HH:MM`. Anchored, one line, fixed-width — the shape of
+ * {@link DECIMAL_SCALE_RE} — and run on one short feed field, never on caller text.
+ */
+const EDITED_BEGIN_MINUTE_RE = /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/;
+
+/**
+ * The edited-events feed (`/json/edited_events.json`): one array interleaving several
+ * event types (`XRA`, `FLA`, `RSP`, `RBR`, `DSF`), 30 keys each. Only `type` is read
+ * off every record; the GOES X-ray (`XRA`) records are parsed again by
+ * {@link EditedXraSchema}.
+ */
+const EditedEventsSchema = z.array(z.looseObject({ type: z.string() }));
+
+/**
+ * The fields of one edited `XRA` record that attribution reads: `observatory` is the GOES
+ * satellite (`G18`, `G19`), `begin_datetime` Z-less UTC, and `region` the NOAA region
+ * SWPC credited, or null when it credited none.
+ */
+const EditedXraSchema = z.object({
+  observatory: z.string(),
+  begin_datetime: z.string().regex(EDITED_BEGIN_MINUTE_RE),
+  region: z.number().int().nullable(),
+});
+
+/**
+ * The key a flare and its edited `XRA` record share: the GOES satellite and the UTC onset
+ * minute. Both times arrive explicit-UTC ISO 8601, so the minute is the first 16
+ * characters — no `Date` parse, which would read SWPC's Z-less tag as local time.
+ */
+function flareRegionKey(observatory: string, beginIso: string): string {
+  return `${observatory}|${beginIso.slice(0, 16)}`;
+}
+
+/**
  * One record of the F10.7 cm radio flux feed. Three per UTC day; `avg_begin_date`,
  * `ninety_day_mean`, and `rec_count` are populated only on the Noon record.
  * `frequency` is 2800 on every record and is not mapped.
@@ -866,7 +948,7 @@ interface RawF107 {
  */
 interface RawSolarRegion {
   area: number | null;
-  c_flare_probability: number | string;
+  c_flare_probability: number | string | null;
   c_xray_events: number;
   first_date: string;
   // latitude and longitude are returned as bare integers in the live feed
@@ -875,37 +957,42 @@ interface RawSolarRegion {
   latitude: number | string | null;
   location: string | null;
   longitude: number | string | null;
-  m_flare_probability: number | string;
+  m_flare_probability: number | string | null;
   m_xray_events: number;
   mag_class: string | null;
   number_spots: number | null;
   observed_date: string;
-  proton_probability: number | string;
+  proton_probability: number | string | null;
   region: number;
   spot_class: string | null;
-  x_flare_probability: number | string;
+  x_flare_probability: number | string | null;
   x_xray_events: number;
 }
 
+/**
+ * One entry of the solar probabilities archive. A probability SWPC did not publish
+ * arrives as null, or as an absent key for a day-two or day-three column.
+ */
 interface RawSolarProbs {
-  '10mev_protons_1_day': number | string;
-  '10mev_protons_2_day'?: number | string;
-  '10mev_protons_3_day'?: number | string;
-  c_class_1_day: number | string;
-  c_class_2_day?: number | string;
-  c_class_3_day?: number | string;
+  '10mev_protons_1_day': number | string | null;
+  '10mev_protons_2_day'?: number | string | null;
+  '10mev_protons_3_day'?: number | string | null;
+  c_class_1_day: number | string | null;
+  c_class_2_day?: number | string | null;
+  c_class_3_day?: number | string | null;
   date: string;
-  m_class_1_day: number | string;
-  m_class_2_day?: number | string;
-  m_class_3_day?: number | string;
-  x_class_1_day: number | string;
-  x_class_2_day?: number | string;
-  x_class_3_day?: number | string;
+  m_class_1_day: number | string | null;
+  m_class_2_day?: number | string | null;
+  m_class_3_day?: number | string | null;
+  x_class_1_day: number | string | null;
+  x_class_2_day?: number | string | null;
+  x_class_3_day?: number | string | null;
 }
 
+/** One record of the GOES integral proton feed; `flux` is null where `fetchFeed` repaired a `NaN`. */
 interface RawProtonFlux {
   energy: string;
-  flux: number;
+  flux: number | null;
   satellite: number;
   time_tag: string;
 }
@@ -939,19 +1026,16 @@ export class SpaceWeatherService {
     const path = '/products/noaa-scales.json';
     const raw = await fetchFeed<Record<string, RawScalesPeriod>>(path, ctx, this.userAgent);
 
-    // These level slots carry either a number or an explicit null. Validate before
-    // permissive numeric normalization could collapse malformed data into a null or a level.
+    // A required level slot carries a whole number 0–5 or an explicit null; anything
+    // else is a shape break, not an unissued level.
     const requiredScale = (
       value: unknown,
       key: '0' | '1' | '2' | '3',
       category: 'G' | 'R' | 'S',
     ): number | null => {
       if (value === null) return null;
-      const level =
-        typeof value === 'string' && DECIMAL_SCALE_RE.test(value.trim()) ? Number(value) : value;
-      if (typeof level === 'number' && Number.isInteger(level) && level >= 0 && level <= 5) {
-        return level;
-      }
+      const level = scaleLevel(value);
+      if (level !== null) return level;
       const problem = value === undefined ? 'a missing' : 'an invalid';
       throw feedFailure(
         'feed_moved',
@@ -959,39 +1043,46 @@ export class SpaceWeatherService {
         path,
       );
     };
-    const normalizePeriod = (
-      r: RawScalesPeriod,
-      key?: '0' | '1' | '2' | '3',
-    ): NoaaScalesPeriod => ({
-      date: r.DateStamp ?? '',
-      time: r.TimeStamp ?? '',
-      // The feed splits the period stamp across two Z-less fields; joined they are the
-      // space-separated shape normalizeSwpcTime() exists for, and every other
-      // timestamp this service emits is explicit ISO 8601 UTC.
-      observedAt:
-        r.DateStamp && r.TimeStamp ? normalizeSwpcTime(`${r.DateStamp} ${r.TimeStamp}`) : '',
-      G: {
-        category: 'G',
-        scale: key === undefined ? parseNum(r.G?.Scale) : requiredScale(r.G?.Scale, key, 'G'),
-        text: r.G?.Text ?? null,
-        minorProb: parseNum(r.G?.Prob),
-        majorProb: null,
-      },
-      R: {
-        category: 'R',
-        scale: key === '0' ? requiredScale(r.R?.Scale, key, 'R') : parseNum(r.R?.Scale),
-        text: r.R?.Text ?? null,
-        minorProb: parseNum(r.R?.MinorProb),
-        majorProb: parseNum(r.R?.MajorProb),
-      },
-      S: {
-        category: 'S',
-        scale: key === '0' ? requiredScale(r.S?.Scale, key, 'S') : parseNum(r.S?.Scale),
-        text: r.S?.Text ?? null,
-        minorProb: parseNum(r.S?.Prob),
-        majorProb: null,
-      },
-    });
+    /** A descriptor belongs to an issued level; an unissued one carries none. */
+    const descriptor = (scale: number | null, entry: RawScaleEntry | undefined) =>
+      scale === null ? null : (entry?.Text ?? null);
+    const normalizePeriod = (r: RawScalesPeriod, key?: '0' | '1' | '2' | '3'): NoaaScalesPeriod => {
+      // Key "0" and forecast G levels are required. Key "-1" and forecast R/S levels are
+      // supplementary: one that fails the level check is unissued and never fails the call.
+      const g = key === undefined ? scaleLevel(r.G?.Scale) : requiredScale(r.G?.Scale, key, 'G');
+      const rLevel = key === '0' ? requiredScale(r.R?.Scale, key, 'R') : scaleLevel(r.R?.Scale);
+      const s = key === '0' ? requiredScale(r.S?.Scale, key, 'S') : scaleLevel(r.S?.Scale);
+      return {
+        date: r.DateStamp ?? '',
+        time: r.TimeStamp ?? '',
+        // The feed splits the period stamp across two Z-less fields; joined they are the
+        // space-separated shape normalizeSwpcTime() exists for, and every other
+        // timestamp this service emits is explicit ISO 8601 UTC.
+        observedAt:
+          r.DateStamp && r.TimeStamp ? normalizeSwpcTime(`${r.DateStamp} ${r.TimeStamp}`) : '',
+        G: {
+          category: 'G',
+          scale: g,
+          text: descriptor(g, r.G),
+          minorProb: parseNum(r.G?.Prob),
+          majorProb: null,
+        },
+        R: {
+          category: 'R',
+          scale: rLevel,
+          text: descriptor(rLevel, r.R),
+          minorProb: parseNum(r.R?.MinorProb),
+          majorProb: parseNum(r.R?.MajorProb),
+        },
+        S: {
+          category: 'S',
+          scale: s,
+          text: descriptor(s, r.S),
+          minorProb: parseNum(r.S?.Prob),
+          majorProb: null,
+        },
+      };
+    };
 
     const today = raw['0'];
     // The feed answered, but not with the shape it is documented to have — the same
@@ -1045,17 +1136,18 @@ export class SpaceWeatherService {
       ctx,
       this.userAgent,
     );
-    return raw.map((r) => {
-      const kp = parseNum(r.Kp) ?? 0;
-      const gScale = kpToGScale(kp);
-      return {
+    return raw.map((r): KpObservation => {
+      const bin = {
         timeTag: normalizeSwpcTime(r.time_tag),
-        kp,
-        gScale,
-        auroraLatitude: gScaleToAuroraLatitude(gScale),
         aRunning: parseNum(r.a_running),
         stationCount: parseNum(r.station_count),
       };
+      // A bin without a value stays a bin without a value: reading it as Kp 0 would
+      // report a measured quiet G0 for an interval nothing was measured in.
+      const kp = parseNum(r.Kp);
+      if (kp === null) return { ...bin, kp: null, gScale: null, auroraLatitude: null };
+      const gScale = kpToGScale(kp);
+      return { ...bin, kp, gScale, auroraLatitude: gScaleToAuroraLatitude(gScale) };
     });
   }
 
@@ -1068,7 +1160,7 @@ export class SpaceWeatherService {
     );
     return raw.map((r) => ({
       timeTag: normalizeSwpcTime(r.time_tag),
-      kp: parseNum(r.kp) ?? 0,
+      kp: parseNum(r.kp),
       observed: r.observed,
       noaaScale: r.noaa_scale ?? null,
     }));
@@ -1152,6 +1244,10 @@ export class SpaceWeatherService {
    * feed — same seven keys, same two energy channels, same 1-minute cadence, same
    * newest time tag — so the past-hour slice its only caller takes is the same 61
    * records either way, for ~4.36 MB less per call.
+   *
+   * A reading without a finite flux (null, a repaired `NaN`, or the fill value) is
+   * dropped rather than passed on: it has no class to report, and the series' last
+   * element is read as the latest reading. Zero and negative readings are real and stay.
    */
   async getXrayFlux(ctx: Context): Promise<XrayFlux[]> {
     const raw = await fetchFeed<RawXrayFlux[]>(
@@ -1159,14 +1255,12 @@ export class SpaceWeatherService {
       ctx,
       this.userAgent,
     );
-    return raw
-      .filter((r) => r.energy === '0.1-0.8nm')
-      .map((r) => ({
-        timeTag: r.time_tag,
-        satellite: r.satellite,
-        fluxWm2: r.flux,
-        energy: r.energy,
-      }));
+    return raw.flatMap((r) => {
+      const fluxWm2 = parseNum(r.flux);
+      return r.energy === '0.1-0.8nm' && fluxWm2 !== null
+        ? [{ timeTag: r.time_tag, satellite: r.satellite, fluxWm2, energy: r.energy }]
+        : [];
+    });
   }
 
   /**
@@ -1195,6 +1289,81 @@ export class SpaceWeatherService {
         satellite: r.satellite,
       }))
       .sort(byIsoAscending('beginTime'));
+  }
+
+  /**
+   * Fetch SWPC's edited events and index their GOES X-ray (`XRA`) records for flare
+   * source-region attribution, or report why attribution is unavailable.
+   *
+   * A flare matches the record from its own satellite (`G<satellite>`) beginning in the
+   * same UTC minute, never another satellite's: GOES-19 records an onset a minute or two
+   * off GOES-18 on about a third of flares, so a minute-only key would pair the wrong
+   * record. Records sharing a key that name different regions read as unassigned.
+   *
+   * This is an opt-in side lookup, so it rejects only on caller cancellation. Every other
+   * failure resolves as `unavailable` with a logged warning, so the caller keeps its
+   * primary answer: `feed_unavailable` or `feed_moved` from the shared funnel, and
+   * `feed_moved` for a body not in the documented shape. The shape check runs out here,
+   * after the funnel, so a break no retry can fix costs one attempt.
+   */
+  async getFlareSourceRegions(ctx: Context): Promise<FlareRegionAttribution> {
+    const path = '/json/edited_events.json';
+    let body: unknown;
+    try {
+      body = await fetchFeed<unknown>(path, ctx, this.userAgent);
+    } catch (error) {
+      // The caller withdrew the request: a cancellation, never a degraded answer.
+      if (ctx.signal.aborted) throw error;
+      const reason =
+        error instanceof McpError && error.data?.reason === 'feed_moved'
+          ? 'feed_moved'
+          : 'feed_unavailable';
+      ctx.log.warning('SWPC edited events unavailable; flare source regions omitted', {
+        path,
+        reason,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return { status: 'unavailable', reason };
+    }
+
+    const unexpectedShape = (error: z.ZodError): FlareRegionAttribution => {
+      const [issue] = error.issues;
+      ctx.log.warning(
+        'SWPC edited events not in the documented shape; flare source regions omitted',
+        {
+          path,
+          reason: 'feed_moved',
+          issue: issue?.message,
+          at: issue?.path,
+        },
+      );
+      return { status: 'unavailable', reason: 'feed_moved' };
+    };
+    const records = EditedEventsSchema.safeParse(body);
+    if (!records.success) return unexpectedShape(records.error);
+
+    const regionsByKey = new Map<string, number | null>();
+    for (const record of records.data) {
+      if (record.type !== 'XRA') continue;
+      const xra = EditedXraSchema.safeParse(record);
+      if (!xra.success) return unexpectedShape(xra.error);
+      const { observatory, begin_datetime, region } = xra.data;
+      const key = flareRegionKey(observatory, normalizeSwpcTime(begin_datetime));
+      regionsByKey.set(
+        key,
+        regionsByKey.has(key) && regionsByKey.get(key) !== region ? null : region,
+      );
+    }
+
+    return {
+      status: 'available',
+      regionOf: ({ satellite, beginTime }) => {
+        const key = flareRegionKey(`G${satellite}`, beginTime);
+        if (!regionsByKey.has(key)) return { status: 'not_yet_edited' };
+        const region = regionsByKey.get(key);
+        return region == null ? { status: 'unassigned' } : { status: 'assigned', region };
+      },
+    };
   }
 
   /**
@@ -1256,10 +1425,11 @@ export class SpaceWeatherService {
           mFlareCount: r.m_xray_events,
           xFlareCount: r.x_xray_events,
           firstObserved: normalizeSwpcTime(r.first_date),
-          cFlareProbability: parseNum(r.c_flare_probability) ?? 0,
-          mFlareProbability: parseNum(r.m_flare_probability) ?? 0,
-          xFlareProbability: parseNum(r.x_flare_probability) ?? 0,
-          protonProbability: parseNum(r.proton_probability) ?? 0,
+          // A probability SWPC left unpublished stays null: a 0 would read as a forecast.
+          cFlareProbability: parseNum(r.c_flare_probability),
+          mFlareProbability: parseNum(r.m_flare_probability),
+          xFlareProbability: parseNum(r.x_flare_probability),
+          protonProbability: parseNum(r.proton_probability),
         };
       });
   }
@@ -1290,11 +1460,12 @@ export class SpaceWeatherService {
       const suffix = dayOffset === 0 ? '1_day' : dayOffset === 1 ? '2_day' : '3_day';
       // Parse each probability once, then expose it under both the legacy
       // date-specific name and the date-neutral alias (#16) so the two never drift.
-      const cClass = parseNum(latest[`c_class_${suffix}` as keyof RawSolarProbs] as string) ?? 0;
-      const mClass = parseNum(latest[`m_class_${suffix}` as keyof RawSolarProbs] as string) ?? 0;
-      const xClass = parseNum(latest[`x_class_${suffix}` as keyof RawSolarProbs] as string) ?? 0;
-      const protons =
-        parseNum(latest[`10mev_protons_${suffix}` as keyof RawSolarProbs] as string) ?? 0;
+      // A value SWPC did not publish — null, or a day column the entry omits — stays
+      // null under both names: a 0 would read as a forecaster's assessment.
+      const cClass = parseNum(latest[`c_class_${suffix}` as keyof RawSolarProbs]);
+      const mClass = parseNum(latest[`m_class_${suffix}` as keyof RawSolarProbs]);
+      const xClass = parseNum(latest[`x_class_${suffix}` as keyof RawSolarProbs]);
+      const protons = parseNum(latest[`10mev_protons_${suffix}` as keyof RawSolarProbs]);
       return {
         date: date.toISOString(),
         cClass1Day: cClass,
@@ -1309,21 +1480,25 @@ export class SpaceWeatherService {
     });
   }
 
-  /** Fetch GOES integral proton flux (3-day, ≥10 MeV channel). */
+  /**
+   * Fetch GOES integral proton flux (3-day, ≥10 MeV channel).
+   *
+   * A record without a finite flux (null, a repaired `NaN`, or the fill value) is
+   * dropped, so the series' last element — the reading the S level is classified
+   * from — is the newest one SWPC actually measured, however old.
+   */
   async getProtonFlux(ctx: Context): Promise<ProtonFlux[]> {
     const raw = await fetchFeed<RawProtonFlux[]>(
       '/json/goes/primary/integral-protons-plot-3-day.json',
       ctx,
       this.userAgent,
     );
-    return raw
-      .filter((r) => r.energy === '>=10 MeV')
-      .map((r) => ({
-        timeTag: r.time_tag,
-        satellite: r.satellite,
-        fluxPfu: r.flux,
-        energy: r.energy,
-      }));
+    return raw.flatMap((r) => {
+      const fluxPfu = parseNum(r.flux);
+      return r.energy === '>=10 MeV' && fluxPfu !== null
+        ? [{ timeTag: r.time_tag, satellite: r.satellite, fluxPfu, energy: r.energy }]
+        : [];
+    });
   }
 
   // ── Alerts ──────────────────────────────────────────────────────────────
@@ -1361,9 +1536,7 @@ export class SpaceWeatherService {
         serialNumber: message.match(SERIAL_RE)?.[1] ?? null,
         cancelsSerialNumber: message.match(CANCEL_SERIAL_RE)?.[1] ?? null,
         cancelsOriginalIssueDatetime: parseValidity(message, ORIGINAL_ISSUE_TIME_RE),
-        continuesSerialNumber: CONTINUED_ALERT_RE.test(message)
-          ? (message.match(CONTINUED_SERIAL_RE)?.[1] ?? null)
-          : null,
+        continuesSerialNumber: parseContinuesSerial(message),
         supersedes: SUPERSEDES_RE.test(message),
         issueDatetime,
         message,

@@ -26,7 +26,10 @@ export interface NoaaScaleEntry {
    * and G.
    */
   minorProb: number | null;
-  /** Storm scale level 0–5, or null when upstream issues no level for this period. */
+  /**
+   * Storm scale level, a whole number 0–5, or null when upstream issues no usable level
+   * for this period.
+   */
   scale: number | null;
   /**
    * Human-readable descriptor, e.g. "moderate"; SWPC's literal "none" at level 0.
@@ -109,26 +112,43 @@ export interface ForecastDiscussion {
 
 // ── Kp index types ─────────────────────────────────────────────────────────
 
-/** One observed Kp index reading. */
-export interface KpObservation {
+/** Fields every observed Kp bin carries, with or without a Kp value. */
+interface KpObservationBin {
   /** Running mean of geomagnetic activity. */
   aRunning: number | null;
+  /** Number of stations contributing. */
+  stationCount: number | null;
+  /** ISO 8601 time tag for the start of the 3-hour interval. */
+  timeTag: string;
+}
+
+/** An observed Kp bin the feed gave a value for. */
+export interface MeasuredKpObservation extends KpObservationBin {
   /** Aurora latitude guidance for this Kp level, e.g. "Aurora possible to ~55°". */
   auroraLatitude: string;
   /** Corresponding NOAA G-scale level (0–5). */
   gScale: number;
-  /** Kp value 0–9. */
+  /** Kp value 0–9; 0 is a measured quiet bin. */
   kp: number;
-  /** Number of stations contributing. */
-  stationCount: number | null;
-  /** ISO 8601 time tag for the 3-hour interval. */
-  timeTag: string;
 }
+
+/**
+ * An observed Kp bin the feed carried no value for: the Kp was absent, null,
+ * unparseable, a bare `NaN` token, or the -9999 fill. Nothing is derived from it.
+ */
+export interface UnavailableKpObservation extends KpObservationBin {
+  auroraLatitude: null;
+  gScale: null;
+  kp: null;
+}
+
+/** One observed Kp bin, discriminated on whether `kp` carries a value. */
+export type KpObservation = MeasuredKpObservation | UnavailableKpObservation;
 
 /** One Kp forecast point. */
 export interface KpForecast {
-  /** Forecasted Kp value. */
-  kp: number;
+  /** Forecasted Kp value; null when the feed carried none for the bin. */
+  kp: number | null;
   /** NOAA scale string, e.g. "G1", or null when not available. */
   noaaScale: string | null;
   /** "observed" or "predicted". */
@@ -210,11 +230,11 @@ export interface SolarWindMag {
 
 // ── Solar activity types ───────────────────────────────────────────────────
 
-/** One GOES X-ray flux reading. */
+/** One GOES X-ray flux reading; a feed record without a finite flux is not one. */
 export interface XrayFlux {
   /** Energy band descriptor. */
   energy: string;
-  /** Flux in W/m² (the "0.1-0.8nm" long channel). */
+  /** Flux in W/m² (the "0.1-0.8nm" long channel); finite, zero and negative included. */
   fluxWm2: number;
   /** Satellite number. */
   satellite: number;
@@ -263,6 +283,32 @@ export interface XrayFlare {
 }
 
 /**
+ * The NOAA region SWPC's edited events credit one flare to. `unassigned` is SWPC's own
+ * edited record naming no region (or records at the same key naming different ones).
+ * `not_yet_edited` is not a verdict: the edited feed lags the flare feed by hours, so a
+ * flare with no edited record yet can still be credited later.
+ */
+export type FlareSourceRegion =
+  | { status: 'assigned'; region: number }
+  | { status: 'unassigned' }
+  | { status: 'not_yet_edited' };
+
+/**
+ * Flare source-region attribution read from SWPC's edited-events feed: a lookup when the
+ * feed answered in its documented shape, otherwise the declared reason it did not —
+ * `feed_unavailable` for a failure that clears on its own (5xx, 429, timeout, an HTML or
+ * unparseable body), `feed_moved` for a permanent 4xx or a body not in the documented
+ * shape, which no retry fixes.
+ */
+export type FlareRegionAttribution =
+  | {
+      status: 'available';
+      /** Attribute one flare by its own satellite's edited record for its onset minute. */
+      regionOf: (flare: Pick<XrayFlare, 'beginTime' | 'satellite'>) => FlareSourceRegion;
+    }
+  | { status: 'unavailable'; reason: 'feed_unavailable' | 'feed_moved' };
+
+/**
  * One daily F10.7 solar radio flux report, measured at 2800 MHz by the Penticton
  * Radio Observatory (NRC Canada).
  *
@@ -297,6 +343,8 @@ export interface F107Observation {
  * A spotless region (plage) arrives with `area`, `spot_class`, `number_spots`, and
  * `mag_class` all null together: `areaMillionths` is null, and the morphology fields
  * read `''` / 0 / `''`.
+ *
+ * A probability SWPC did not publish is null, never 0: a 0 is a forecast.
  */
 export interface SolarRegion {
   /**
@@ -305,8 +353,8 @@ export interface SolarRegion {
   areaMillionths: number | null;
   /** C-class flares SWPC attributed to this region on `observedDate`. */
   cFlareCount: number;
-  /** C-class flare probability (%), for the UTC day after `observedDate`. */
-  cFlareProbability: number;
+  /** C-class flare probability (%), for the UTC day after `observedDate`; null when unpublished. */
+  cFlareProbability: number | null;
   /** ISO 8601 UTC time SWPC first recorded this region. */
   firstObserved: string;
   /** Heliographic latitude, e.g. "N17". */
@@ -317,56 +365,57 @@ export interface SolarRegion {
   magClass: string;
   /** M-class flares SWPC attributed to this region on `observedDate`. */
   mFlareCount: number;
-  /** M-class flare probability (%), for the UTC day after `observedDate`. */
-  mFlareProbability: number;
+  /** M-class flare probability (%), for the UTC day after `observedDate`; null when unpublished. */
+  mFlareProbability: number | null;
   /** Number of sunspots; 0 for a spotless region. */
   numberSpots: number;
   /** UTC observation date; the probability fields cover the following day. */
   observedDate: string;
-  /** Proton event probability (%), for the UTC day after `observedDate`. */
-  protonProbability: number;
+  /** Proton event probability (%), for the UTC day after `observedDate`; null when unpublished. */
+  protonProbability: number | null;
   /** NOAA active region number. */
   region: number;
   /** Spot classification; empty for a spotless region. */
   spotClass: string;
   /** X-class flares SWPC attributed to this region on `observedDate`. */
   xFlareCount: number;
-  /** X-class flare probability (%), for the UTC day after `observedDate`. */
-  xFlareProbability: number;
+  /** X-class flare probability (%), for the UTC day after `observedDate`; null when unpublished. */
+  xFlareProbability: number | null;
 }
 
 /**
  * Flare probability forecast for one day. Each probability is exposed under both
  * a legacy date-specific name (`*1Day`) and a date-neutral alias — the latter
  * reads correctly for every forecast date, not just day one (#16). The two
- * always carry the same value.
+ * always carry the same value, null included: a probability SWPC did not publish
+ * is null, never 0.
  */
 export interface SolarProbabilities {
   /** Probability of a C-class flare (%). */
-  cClass1Day: number;
+  cClass1Day: number | null;
   /** Probability of a C-class flare (%). Date-neutral alias of cClass1Day. */
-  cClassProbability: number;
+  cClassProbability: number | null;
   /** Forecast date. */
   date: string;
   /** Probability of an M-class flare (%). */
-  mClass1Day: number;
+  mClass1Day: number | null;
   /** Probability of an M-class flare (%). Date-neutral alias of mClass1Day. */
-  mClassProbability: number;
+  mClassProbability: number | null;
   /** Probability of a ≥10 MeV proton event (%). Date-neutral alias of protons1Day. */
-  protonEventProbability: number;
+  protonEventProbability: number | null;
   /** Probability of ≥10 MeV proton event (%). */
-  protons1Day: number;
+  protons1Day: number | null;
   /** Probability of an X-class flare (%). */
-  xClass1Day: number;
+  xClass1Day: number | null;
   /** Probability of an X-class flare (%). Date-neutral alias of xClass1Day. */
-  xClassProbability: number;
+  xClassProbability: number | null;
 }
 
-/** One integral proton flux reading from GOES. */
+/** One integral proton flux reading from GOES; a feed record without a finite flux is not one. */
 export interface ProtonFlux {
   /** Energy channel, e.g. ">=10 MeV". */
   energy: string;
-  /** Flux in particle flux units (pfu). */
+  /** Flux in particle flux units (pfu); finite. */
   fluxPfu: number;
   /** Satellite number. */
   satellite: number;
@@ -400,7 +449,13 @@ export interface SpaceWeatherAlert {
    * not global identifiers. Extension and continuation links never populate this.
    */
   cancelsSerialNumber: string | null;
-  /** Predecessor serial from a "CONTINUED ALERT:" record, or null when no link is stated. */
+  /**
+   * The serial of the predecessor this record replaces: "Continuation of Serial Number:" on
+   * a "CONTINUED ALERT:" record, "Extension to Serial Number:" on an "EXTENDED WARNING:"
+   * record. Null when no link is stated; either line under any other headline counts for
+   * nothing. Like {@link SpaceWeatherAlert.cancelsSerialNumber}, it resolves against
+   * {@link SpaceWeatherAlert.serialNumber} under this record's own message code.
+   */
   continuesSerialNumber: string | null;
   /** ISO 8601 issue datetime. */
   issueDatetime: string;

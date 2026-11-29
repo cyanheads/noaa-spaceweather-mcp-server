@@ -6,18 +6,11 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { kpHeadline, timeTagList } from '@/services/space-weather/kp-headline.js';
 import { getSpaceWeatherService } from '@/services/space-weather/space-weather-service.js';
 import type { NoaaScaleEntry, NoaaScalesPeriod } from '@/services/space-weather/types.js';
 
 // ── Output sub-schemas ──────────────────────────────────────────────────────
-
-const ScaleSummarySchema = z
-  .object({
-    scale: z.number().describe('Level 0–5.'),
-    text: z.string().describe('Descriptor, e.g. "Moderate"; "none" at level 0.'),
-    label: z.string().describe('Label, e.g. "G2".'),
-  })
-  .describe('One NOAA scale level.');
 
 const NullableScaleSchema = z
   .object({
@@ -36,7 +29,7 @@ const RadioForecastSchema = z
     scale: z
       .number()
       .nullable()
-      .describe('R level 0–5; null when SWPC issued a probability, not a level.'),
+      .describe('R level 0–5; null when SWPC issued a probability or no usable level.'),
     text: z.string().nullable().describe('R descriptor; null when no level was issued.'),
     label: z.string().nullable().describe('Label, e.g. "R1"; null when no level was issued.'),
     minorProbPercent: z
@@ -55,7 +48,7 @@ const RadiationForecastSchema = z
     scale: z
       .number()
       .nullable()
-      .describe('S level 0–5; null when SWPC issued a probability, not a level.'),
+      .describe('S level 0–5; null when SWPC issued a probability or no usable level.'),
     text: z.string().nullable().describe('S descriptor; null when no level was issued.'),
     label: z.string().nullable().describe('Label, e.g. "S1"; null when no level was issued.'),
     probPercent: z
@@ -74,14 +67,13 @@ const ForecastPeriodSchema = z
   })
   .describe('One forecast day.');
 
-const ObservedMaximaSchema = z
-  .object({
-    date: z.string().describe('SWPC date stamp, e.g. "2026-06-03".'),
-    G: ScaleSummarySchema.describe('Maximum observed G level over the past 24 hours.'),
-    R: ScaleSummarySchema.describe('Maximum observed R level over the past 24 hours.'),
-    S: ScaleSummarySchema.describe('Maximum observed S level over the past 24 hours.'),
-  })
-  .describe('Rolling 24-hour observed maxima.');
+/** Described where it is used: the `yesterday` field states the period and its null rule. */
+const ObservedMaximaSchema = z.object({
+  date: z.string().describe('SWPC date stamp, e.g. "2026-06-03".'),
+  G: NullableScaleSchema.describe('Maximum G level.'),
+  R: NullableScaleSchema.describe('Maximum R level.'),
+  S: NullableScaleSchema.describe('Maximum S level.'),
+});
 
 const DiscussionSchema = z
   .object({
@@ -116,34 +108,30 @@ function joinWords(words: (string | null | undefined)[]): string {
   return words.filter((word): word is string => Boolean(word)).join(' ');
 }
 
-/** One level on {@link ScaleSummarySchema}'s shape. */
-function scaleSummary(
-  entry: NoaaScaleEntry,
-  scale: number,
-): { label: string; scale: number; text: string } {
-  return { scale, text: entry.text ?? '', label: `${entry.category}${scale}` };
-}
-
-/** A latest observation or G forecast may carry no issued level. */
+/**
+ * One level on {@link NullableScaleSchema}'s shape. A latest observation, 24-hour
+ * maximum, or G forecast may carry no issued level.
+ */
 function scaleOrUnissued(entry: NoaaScaleEntry) {
   return entry.scale === null
     ? { scale: null, text: null, label: null }
-    : scaleSummary(entry, entry.scale);
+    : { scale: entry.scale, text: entry.text ?? '', label: `${entry.category}${entry.scale}` };
 }
 
 /**
- * The rolling 24-hour maxima are supplementary. Return null when a level is
- * unavailable. The shared feed clock does not give the time of any maximum.
+ * The rolling 24-hour maxima are supplementary, so each level stands on its own: an
+ * unissued one leaves the others intact. Null only when the period is absent or
+ * carries no issued level. The shared feed clock does not give the time of any maximum.
  */
 function observedMaxima(period: NoaaScalesPeriod | null) {
   if (!period) return null;
   const { G, R, S } = period;
-  if (G.scale === null || R.scale === null || S.scale === null) return null;
+  if (G.scale === null && R.scale === null && S.scale === null) return null;
   return {
     date: period.date,
-    G: scaleSummary(G, G.scale),
-    R: scaleSummary(R, R.scale),
-    S: scaleSummary(S, S.scale),
+    G: scaleOrUnissued(G),
+    R: scaleOrUnissued(R),
+    S: scaleOrUnissued(S),
   };
 }
 
@@ -170,7 +158,9 @@ function forecastLevel(entry: NoaaScaleEntry): {
  * The level and the probabilities render independently. Gating the probabilities on a
  * null level would leave them unrendered for a schema-valid combination — a day with
  * both — so a probability is shown whenever SWPC issued one. A day upstream issued
- * neither a level nor a probability for reads "—" rather than claiming level 0.
+ * neither a level nor a probability for reads "—" rather than claiming level 0. An
+ * issued descriptor, SWPC's "none" included, renders as written; an absent one adds
+ * nothing.
  */
 function forecastCell(
   category: string,
@@ -179,8 +169,7 @@ function forecastCell(
 ): string {
   const level = joinWords([
     entry.scale === null ? entry.label : `${entry.label ?? category} (scale ${entry.scale})`,
-    // "none" alongside an explicit level 0 adds nothing.
-    entry.text && entry.text.toLowerCase() !== 'none' ? entry.text : null,
+    entry.text,
   ]);
   const chances = probabilities
     .filter((probability): probability is [number, string] => probability[0] !== null)
@@ -214,15 +203,26 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
     observedAt: z
       .string()
       .describe('ISO 8601 UTC stamp for the latest scales period, e.g. "2026-06-04T15:00:00Z".'),
-    currentKp: z.number().describe('Latest observed planetary K-index (0–9).'),
-    currentGScale: z.number().describe('G level (0–5) for currentKp.'),
+    currentKp: z
+      .number()
+      .nullable()
+      .describe('Latest observed planetary K-index (0–9); null when no bin has a value.'),
+    currentGScale: z.number().nullable().describe('G level (0–5) for currentKp.'),
     auroraLatitude: z
       .string()
+      .nullable()
       .describe(
         'Aurora guidance for currentKp, e.g. "Aurora possible to ~55° geomagnetic latitude".',
       ),
+    currentKpTimeTag: z
+      .string()
+      .nullable()
+      .describe('Start (ISO 8601 UTC) of the 3-hour bin currentKp is from.'),
+    kpUnavailableBins: z
+      .array(z.string())
+      .describe('Observed time tags with no Kp value, oldest first.'),
     yesterday: ObservedMaximaSchema.nullable().describe(
-      'R/S/G rolling 24-hour observed maxima with their SWPC date stamp. Null when the period or a level is unavailable.',
+      'R/S/G rolling 24-hour observed maxima with their SWPC date stamp. Null when absent or no level was issued.',
     ),
     today: z
       .object({
@@ -252,7 +252,7 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
     {
       reason: 'feed_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed returns 5xx or 429, times out, or answers with a body that is not parseable JSON. Retried for up to 45 seconds in total before failing.',
+      when: 'SWPC feed returns a 5xx other than 501 or a 429, times out, or answers with a body that is not parseable JSON. Retried for up to 45 seconds in total before failing.',
       retryable: true,
       thrownBy: 'service',
       recovery: 'Retry in 30–60 seconds; SWPC feeds occasionally lag during high-activity events.',
@@ -260,7 +260,7 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
     {
       reason: 'feed_moved',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed returns a permanent 4xx, the scales feed lacks its latest observed period (key "0") or carries a malformed required scale field, or the forecast discussion has no topic section. Fails in one attempt.',
+      when: 'SWPC feed returns a permanent 4xx, a 501, or a redirect the client cannot follow; the scales feed lacks its latest observed period (key "0") or carries a malformed required scale field; or the forecast discussion has no topic section. Fails in one attempt.',
       retryable: false,
       recovery:
         'Retrying will not help — the SWPC feed path no longer resolves or no longer has the expected shape; the feed URL needs updating against SWPC current inventory.',
@@ -279,12 +279,8 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
       input.include_discussion ? svc.getForecastDiscussion(ctx) : null,
     ]);
 
-    // Latest Kp is the last element of the observed array
-    const latestKp = kpObs.length > 0 ? kpObs[kpObs.length - 1] : null;
-    const currentKp = latestKp?.kp ?? 0;
-    const currentGScale = latestKp?.gScale ?? 0;
-    const auroraLatitude =
-      latestKp?.auroraLatitude ?? 'No significant aurora expected at mid-latitudes';
+    // The whole observed feed is in scope: its latest bin with a value, and every gap.
+    const { headline } = kpHeadline(kpObs);
 
     const today = scales.today;
 
@@ -322,9 +318,7 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
 
     return {
       observedAt: today.observedAt,
-      currentKp,
-      currentGScale,
-      auroraLatitude,
+      ...headline,
       yesterday: observedMaxima(scales.yesterday),
       today: {
         G: scaleOrUnissued(today.G),
@@ -351,9 +345,8 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
   },
 
   format: (result) => {
-    /** Normalize scale text: empty string or NOAA's literal "none" → "—". */
-    const scaleText = (t: string | null) =>
-      escapeMarkdownInline(t && t.toLowerCase() !== 'none' ? t : '—');
+    /** An issued descriptor, SWPC's "none" included, as written; "—" only when absent. */
+    const scaleText = (t: string | null) => escapeMarkdownInline(t || '—');
     const levelText = (level: typeof result.today.G) =>
       `${escapeMarkdownInline(level.label ?? '')} (scale ${level.scale}) ${scaleText(level.text)}`;
     /** The three G/R/S lines of one level-carrying period. */
@@ -375,9 +368,17 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
     lines.push('');
     lines.push(`**Summary:** ${escapeMarkdownInline(result.summary)}`);
     lines.push('');
+    // Each Kp headline field renders on its own, so a missing value never prints a number.
+    const kpCells = [
+      `**Current Kp:** ${result.currentKp ?? 'unavailable'}${result.currentKpTimeTag === null ? '' : ` (3-hour bin from ${escapeMarkdownInline(result.currentKpTimeTag)})`}`,
+    ];
+    if (result.currentGScale !== null) kpCells.push(`**G-scale:** ${result.currentGScale}`);
     lines.push(
-      `**Current Kp:** ${result.currentKp} | **G-scale:** ${result.currentGScale} — ${escapeMarkdownInline(result.auroraLatitude)}`,
+      `${kpCells.join(' | ')}${result.auroraLatitude === null ? '' : ` — ${escapeMarkdownInline(result.auroraLatitude)}`}`,
     );
+    if (result.kpUnavailableBins.length > 0) {
+      lines.push(`**Observed Kp bins without a value:** ${timeTagList(result.kpUnavailableBins)}`);
+    }
     lines.push('');
     lines.push('### 24-Hour Observed Maxima');
     if (result.yesterday) {

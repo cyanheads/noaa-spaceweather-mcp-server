@@ -288,18 +288,28 @@ describe('getKpIndex', () => {
     expect(() => getKpIndex.input.parse({ window_days: 8 })).toThrow();
   });
 
-  it('defaults currentKp to 0 when no observations in window', async () => {
-    // All observations older than the window
-    const oldObservation = {
-      timeTag: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString(),
-      kp: 5,
-      gScale: 1,
-      auroraLatitude: 'Aurora possible to ~60° geomagnetic latitude',
-      aRunning: null,
-      stationCount: 10,
-    };
+  it('returns a null headline when no observation in the window has a value (#55)', async () => {
+    // Both rows are older than the window; the gap among them is not this window's.
+    const oldObservations: KpObservation[] = [
+      {
+        timeTag: new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString(),
+        kp: 5,
+        gScale: 1,
+        auroraLatitude: 'Aurora possible to ~60° geomagnetic latitude',
+        aRunning: null,
+        stationCount: 10,
+      },
+      {
+        timeTag: new Date(Date.now() - 9 * 24 * 60 * 60 * 1000).toISOString(),
+        kp: null,
+        gScale: null,
+        auroraLatitude: null,
+        aRunning: null,
+        stationCount: null,
+      },
+    ];
     const svc = {
-      getKpObserved: vi.fn().mockResolvedValue([oldObservation]),
+      getKpObserved: vi.fn().mockResolvedValue(oldObservations),
       getKpForecast: vi.fn().mockResolvedValue([]),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
@@ -309,8 +319,34 @@ describe('getKpIndex', () => {
     const result = await getKpIndex.handler(input, ctx);
 
     expect(result.observedCount).toBe(0);
-    expect(result.currentKp).toBe(0);
-    expect(result.currentGScale).toBe(0);
+    expect(result.currentKp).toBeNull();
+    expect(result.currentGScale).toBeNull();
+    expect(result.auroraLatitude).toBeNull();
+    expect(result.currentKpTimeTag).toBeNull();
+    expect(result.kpUnavailableBins).toEqual([]);
+  });
+
+  it('formats a headline with no value as unavailable, with every listed bin (#55)', () => {
+    const output = getKpIndex.output.parse({
+      observed: [],
+      forecast: [],
+      currentKp: null,
+      currentGScale: null,
+      auroraLatitude: null,
+      currentKpTimeTag: null,
+      kpUnavailableBins: ['2026-06-04T09:00:00Z', '2026-06-04T12:00:00Z'],
+      forecastUnavailableBins: ['2026-06-04T18:00:00Z'],
+      observedCount: 0,
+    });
+    const text = (getKpIndex.format!(output)[0] as { text: string }).text;
+
+    expect(text).toContain('**Current Kp:** unavailable\n');
+    // No Kp or G number and no aurora guidance stand in for the missing value.
+    expect(text).not.toMatch(/Kp \d|G\d|\*\*Aurora:\*\*|aurora/);
+    expect(text).toContain(
+      '**Observed bins without a value:** 2026-06-04T09:00:00Z, 2026-06-04T12:00:00Z',
+    );
+    expect(text).toContain('**Forecast bins without a value:** 2026-06-04T18:00:00Z');
   });
 
   it('formats output with Kp header and both series', () => {
@@ -337,6 +373,9 @@ describe('getKpIndex', () => {
       currentKp: 5,
       currentGScale: 1,
       auroraLatitude: 'Aurora possible to ~60° geomagnetic latitude',
+      currentKpTimeTag: '2026-06-04T12:00:00Z',
+      kpUnavailableBins: [],
+      forecastUnavailableBins: [],
       observedCount: 1,
     };
     const blocks = getKpIndex.format!(output);
@@ -345,6 +384,8 @@ describe('getKpIndex', () => {
     expect(text).toContain('G1');
     expect(text).toContain('Forecast');
     expect(text).toContain('Aurora possible to ~60°');
+    expect(text).toContain('**Current Kp:** 5 (G1), 3-hour bin from 2026-06-04T12:00:00Z');
+    expect(text).not.toContain('bins without a value');
   });
 
   it('excludes an observed reading whose true time is just before the window cutoff, where string compare would wrongly include it (#17)', async () => {
@@ -389,5 +430,91 @@ describe('getKpIndex', () => {
     expect(times).toContain(insideTag);
     expect(result.observedCount).toBe(1);
     expect(result.currentKp).toBe(5); // latest in-window reading
+  });
+});
+
+/**
+ * The observed window is elapsed time from the clock, so a DST transition in the
+ * process zone (America/Los_Angeles, pinned in vitest.config.ts) changes neither its
+ * length nor its inclusive edge (#58).
+ */
+describe('getKpIndex window across daylight-saving transitions (#58)', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** The observed time tags the tool keeps from `tags` at `now`, plus the rendered text. */
+  async function windowAt(now: string, windowDays: number, tags: string[]) {
+    vi.setSystemTime(new Date(now));
+    const observations: KpObservation[] = tags.map((timeTag) => ({
+      timeTag,
+      kp: 2,
+      gScale: 0,
+      auroraLatitude: 'No significant aurora expected at mid-latitudes',
+      aRunning: null,
+      stationCount: 8,
+    }));
+    mockGetSpaceWeatherService.mockReturnValue({
+      getKpObserved: vi.fn().mockResolvedValue(observations),
+      getKpForecast: vi.fn().mockResolvedValue([]),
+    } as never);
+    const result = await getKpIndex.handler(
+      getKpIndex.input.parse({ window_days: windowDays }),
+      createMockContext({ errors: getKpIndex.errors }),
+    );
+    const text = (getKpIndex.format!(result)[0] as { text: string }).text;
+    return { kept: result.observed.map((r) => r.timeTag), text };
+  }
+
+  it('runs in a DST-observing zone, pinned in vitest.config.ts', () => {
+    expect(Intl.DateTimeFormat().resolvedOptions().timeZone).toBe('America/Los_Angeles');
+    expect(new Date('2026-01-15T12:00:00Z').getTimezoneOffset()).toBe(480); // PST
+    expect(new Date('2026-07-15T12:00:00Z').getTimezoneOffset()).toBe(420); // PDT
+  });
+
+  it('drops a bin 24.5 hours old just after a fall-back transition', async () => {
+    // 09:30Z on 2026-11-01 is 01:30 PST, 30 minutes after the clocks fell back; one
+    // local-calendar day earlier is 01:30 PDT, which would make a 25-hour window.
+    const { kept, text } = await windowAt('2026-11-01T09:30:00Z', 1, [
+      '2026-10-31T09:00:00Z',
+      '2026-10-31T12:00:00Z',
+    ]);
+    expect(kept).toEqual(['2026-10-31T12:00:00Z']);
+    expect(text).not.toContain('2026-10-31T09:00:00Z');
+    expect(text).toContain('2026-10-31T12:00:00Z');
+  });
+
+  it('keeps a bin exactly 24 hours old just after a spring-forward transition', async () => {
+    // 12:00Z on 2026-03-08 is 05:00 PDT; one local-calendar day earlier is 05:00 PST,
+    // which would make a 23-hour window.
+    const { kept, text } = await windowAt('2026-03-08T12:00:00Z', 1, [
+      '2026-03-07T09:00:00Z',
+      '2026-03-07T12:00:00Z',
+      '2026-03-08T09:00:00Z',
+    ]);
+    expect(kept).toEqual(['2026-03-07T12:00:00Z', '2026-03-08T09:00:00Z']);
+    expect(text).toContain('2026-03-07T12:00:00Z');
+  });
+
+  it('measures a 7-day window spanning a fall-back transition as 168 hours', async () => {
+    const { kept } = await windowAt('2026-11-05T09:30:00Z', 7, [
+      '2026-10-29T09:00:00Z',
+      '2026-10-29T12:00:00Z',
+    ]);
+    expect(kept).toEqual(['2026-10-29T12:00:00Z']);
+  });
+
+  it('keeps the same 24-hour window on a day with no transition (control)', async () => {
+    const { kept } = await windowAt('2026-06-24T06:00:00Z', 1, [
+      '2026-06-23T03:00:00Z',
+      '2026-06-23T06:00:00Z',
+      '2026-06-24T03:00:00Z',
+    ]);
+    expect(kept).toEqual(['2026-06-23T06:00:00Z', '2026-06-24T03:00:00Z']);
   });
 });

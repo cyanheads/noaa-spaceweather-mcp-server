@@ -47,15 +47,15 @@ Space weather from NOAA's Space Weather Prediction Center: geomagnetic storms, K
 ### `noaa_spaceweather_get_conditions` <sub>tool</sub>
 
 - `include_discussion` (bool, default false) is the only input; one call composes the `noaa-scales.json` and `noaa-planetary-k-index.json` feeds, plus the `discussion.txt` product when the discussion is requested
-- `today` holds the latest observed R/S/G levels. `yesterday` holds the rolling 24-hour observed maxima with SWPC’s date stamp, or null when unavailable. An unissued latest level or forecast G has null `scale`, `text`, and `label`. Forecast R/S can carry probabilities. The three-day forecast starts on the current UTC date. The latest Kp comes with its G-scale equivalent and aurora-latitude guidance.
+- `today` holds the latest observed R/S/G levels. `yesterday` holds the rolling 24-hour observed maxima with SWPC’s date stamp, or null when the period is absent or SWPC issued no level in it. Each maximum, like a latest level or forecast G, can be unissued, with null `scale`, `text`, and `label`; a forecast R/S level that is not a whole number 0–5 reads as unissued too. Forecast R/S can carry probabilities. The three-day forecast starts on the current UTC date. The latest observed Kp bin with a value comes with its G-scale equivalent, aurora-latitude guidance, and `currentKpTimeTag` (the bin's 3-hour start); all four are null when no bin has a value, and `kpUnavailableBins` lists the observed bins without one.
 - With `include_discussion`, the forecaster-written Forecast Discussion split into its topic sections (Solar Activity, Energetic Particle, Solar Wind, Geospace), each with its 24-hour summary and 3-day forecast text
 
 ---
 
 ### `noaa_spaceweather_get_kp_index` <sub>tool</sub>
 
-- `window_days` (1–7, default 1) bounds the observed series, and `observedCount` reports how many readings matched; the forecast is always SWPC's full 3-day series of forward-looking `estimated`/`predicted` rows
-- Each record carries Kp, its G level and label, and aurora-latitude guidance. G levels follow SWPC's minus-third band floors — G1 starts at Kp 4.67 (5−), and only Kp 9 is G5
+- `window_days` (1–7, default 1) bounds the observed series, and `observedCount` counts the in-window bins with a value; the forecast is always SWPC's full 3-day series of forward-looking `estimated`/`predicted` rows
+- Each record carries Kp, its G level and label, and aurora-latitude guidance. A bin without a value (absent, null, NaN, or fill) is not a record: its time tag goes to `kpUnavailableBins` (scoped to `window_days`), or to `forecastUnavailableBins` for a forward forecast row. The headline `currentKp` comes from the latest in-window bin with a value, and its fields are null together when none has one. G levels follow SWPC's minus-third band floors — G1 starts at Kp 4.67 (5−), and only Kp 9 is G5
 
 ---
 
@@ -77,15 +77,16 @@ Space weather from NOAA's Space Weather Prediction Center: geomagnetic storms, K
 
 ### `noaa_spaceweather_get_solar_activity` <sub>tool</sub>
 
-- `flare_hours` (1–168, default 24) bounds the flare events returned by onset over the feed's rolling 7 days; `include_regions` (default true) toggles per-region detail to control response size
-- Returns discrete flare events with onset, peak, and decay classes, peak flux, and the NOAA R level (0–5) it implies (decay is null while a flare is in progress; peak fields are null when SWPC recorded no peak); GOES X-ray flux with its flare class (`flareClassFull`); the daily F10.7 cm radio flux with its observation time; 3-day C/M/X flare and proton-event probabilities (`cClassProbability`, `mClassProbability`, `xClassProbability`, `protonEventProbability` — the deprecated `*1Day` names still carry them in `structuredContent`); and the S level from ≥10 MeV proton flux
-- With `include_regions`, each active region's sunspot area, the C/M/X flare counts SWPC attributed to it on its observation day, and its next-day flare probabilities
+- `flare_hours` (1–168, default 24) bounds the flare events returned by onset over the feed's rolling 7 days; `include_regions` (default true) toggles per-region detail to control response size; `include_source_region` (default false) tags each flare event with the NOAA region SWPC's edited events credit it to, at the cost of one more ~550 KB feed read
+- Returns discrete flare events with onset, peak, and decay classes, peak flux, and the NOAA R level (0–5) it implies (decay is null while a flare is in progress; peak fields are null when SWPC recorded no peak); GOES X-ray flux with its flare class (`flareClassFull`); the daily F10.7 cm radio flux with its observation time; 3-day C/M/X flare and proton-event probabilities (`cClassProbability`, `mClassProbability`, `xClassProbability`, `protonEventProbability` — the deprecated `*1Day` names still carry them in `structuredContent`); and the S level from ≥10 MeV proton flux. The S level and its text are null, never S0, when no ≥10 MeV reading has a finite flux, and a probability SWPC left unpublished is null under both names and renders "unavailable"
+- With `include_source_region`, each flare event also carries `sourceRegion` (the NOAA region number) and `sourceRegionStatus`: `assigned`, `unassigned` (SWPC's edited record names no region yet; SWPC may credit one later, most often for recent flares), or `not_yet_edited` (the edited feed lags the flare feed by hours). If the edited-events feed fails, the fields are omitted and a notice says why
+- With `include_regions`, each active region's sunspot area, the C/M/X flare counts SWPC attributed to it on its observation day, and its next-day flare probabilities, each null when SWPC left it unpublished
 
 ---
 
 ### `noaa_spaceweather_get_alerts` <sub>tool</sub>
 
-- `active_only` (default true) returns in-force Warnings, Watches, and Alerts. It drops cancellations and their targets, superseded Watches, older links in explicit Alert continuation chains, Summaries, and expired products. `max_age_hours` (1–720, default 48) bounds the lookback. An active product with a future validity end can survive that cutoff. Set `active_only: false` for the complete history within the window.
+- `active_only` (default true) returns in-force Warnings, Watches, and Alerts. It drops cancellations and their targets, superseded Watches, older links in explicit Alert continuation and Warning extension chains, Summaries, and expired products. `max_age_hours` (1–720, default 48) bounds the lookback. An active product with a future validity end can survive that cutoff. Set `active_only: false` for the complete history within the window.
 - Each record carries product type, NOAA scale and level (0 means "no scale stated," not zero severity), serial number, parsed validity window, `cancelled`, and full message text. Under `active_only` the response also counts what it excluded, by reason, so an empty result reads as "quiet" or "everything was filtered"
 
 ---
@@ -107,7 +108,7 @@ Agent-friendly output:
 - Observed timestamps on every response so agents can reason about data freshness
 - Plain-language summaries and verdicts alongside raw values — agents can display or reason without re-interpreting indices
 - Bz component surfaced as a first-class field in solar wind output (southward Bz = primary storm driver)
-- Typed error contracts with recovery hints, split on whether retrying can help: a transient feed failure is `feed_unavailable` → "Retry in 30–60 s"; a feed path SWPC no longer serves is `feed_moved` → "Retrying will not help", raised on the first attempt
+- Typed error contracts with recovery hints, split on whether retrying can help: a transient feed failure is `feed_unavailable` → "Retry in 30–60 s"; a feed path SWPC no longer serves, or a redirect the client cannot follow, is `feed_moved` → "Retrying will not help", raised on the first attempt
 
 ---
 
