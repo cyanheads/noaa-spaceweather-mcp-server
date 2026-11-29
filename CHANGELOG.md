@@ -4,7 +4,7 @@ All notable changes to this project. Each entry links to its full per-version fi
 
 ## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-11-29 · ⚠️ Breaking
 
-Missing Kp, proton, and probability readings report null instead of 0 and one unissued 24-hour scale no longer hides the rest (breaking output changes); extended warnings leave the active alert list; flare events can carry SWPC's source region.
+Missing Kp, proton, and probability readings report null instead of 0 and one unissued 24-hour scale no longer hides the rest (breaking output changes); a Warning replaced by its extension leaves the active alert list; flare events can carry SWPC's source region.
 
 ## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-11-21 · ⚠️ Breaking
 
