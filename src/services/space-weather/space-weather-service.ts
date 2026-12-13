@@ -13,11 +13,18 @@ import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout, type RequestContext, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import type {
   AuroraForecastData,
+  ElectronFeedSpan,
+  ElectronFlux,
   F107Observation,
+  FeedFailureReason,
   FlareRegionAttribution,
   ForecastDiscussion,
+  KpDailyIndicesResult,
+  KpEstimated1mResult,
   KpForecast,
   KpObservation,
+  KpOutlook,
+  KpOutlookDay,
   NoaaScalesData,
   NoaaScalesPeriod,
   ProtonFlux,
@@ -166,14 +173,6 @@ function tryParseJson<T>(text: string): { value: T } | null {
 }
 
 /**
- * The declared failure reasons every tool's `errors[]` exposes for an upstream feed
- * failure. They split on whether retrying can ever help, because the recovery hint the
- * framework fills from a tool's contract is one-per-reason and the two hints point in
- * opposite directions.
- */
-type FeedFailureReason = 'feed_unavailable' | 'feed_moved';
-
-/**
  * Wire-shaped feed failure: `reason` lets the framework fill the recovery hint from the
  * calling tool's contract, `path` names the feed on every class (an HTTP-origin error
  * carries a status but no path of its own), and `data` from the underlying rejection is
@@ -255,6 +254,12 @@ function feedFailureReason(error: unknown): FeedFailureReason | null {
 /** Matches a body whose first markup is an HTML document rather than feed content. */
 const HTML_BODY_RE = /^\s*<(!DOCTYPE\s+html|html[\s>])/i;
 
+/** Per-call retry override for best-effort side feeds (omitted = full ladder). */
+interface FeedFetchOptions {
+  /** Override `withRetry`'s retry count (`0` = 1 attempt, no retries). */
+  maxRetries?: number;
+}
+
 /**
  * The single funnel every feed call passes through — JSON or plain text — so it is also
  * the one place a rejection is classified against the tools' declared error contract.
@@ -276,6 +281,7 @@ function withFeedClassification<T>(
   path: string,
   ctx: Context,
   run: (reqCtx: RequestContext, signal: AbortSignal) => Promise<T>,
+  options?: FeedFetchOptions,
 ): Promise<T> {
   // Cast ctx to RequestContext for framework utils — Context is structurally
   // compatible but lacks the index signature the type expects.
@@ -286,6 +292,7 @@ function withFeedClassification<T>(
     baseDelayMs: 1000,
     deadlineMs: RETRY_DEADLINE_MS,
     signal: ctx.signal,
+    ...(options?.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
   }).catch((error: unknown) => {
     // The caller withdrew the request; nothing about the feed failed.
     if (ctx.signal.aborted) throw error;
@@ -320,34 +327,44 @@ async function requestBody(
 }
 
 /** Fetch and parse a JSON feed, through the shared retry-plus-classify funnel. */
-function fetchFeed<T>(path: string, ctx: Context, userAgent: string): Promise<T> {
-  return withFeedClassification(path, ctx, async (reqCtx, signal) => {
-    const text = await requestBody(path, reqCtx, signal, userAgent);
-    if (HTML_BODY_RE.test(text)) {
-      throw serviceUnavailable(
-        `SWPC feed returned HTML instead of JSON — likely rate-limited or unavailable.`,
-        { path },
-      );
-    }
-    try {
-      return JSON.parse(text) as T;
-    } catch (err) {
-      // A bare NaN/Infinity token is a lexical error: the parse aborts before any
-      // value exists, so a reviver can never reach it. Repair only a body that has
-      // already failed — the happy path never pays for the scan, and these bodies
-      // reach 4.5 MB.
-      const repaired = nullOutNonFiniteTokens(text);
-      if (repaired !== text) {
-        const parsed = tryParseJson<T>(repaired);
-        if (parsed) return parsed.value;
+function fetchFeed<T>(
+  path: string,
+  ctx: Context,
+  userAgent: string,
+  options?: FeedFetchOptions,
+): Promise<T> {
+  return withFeedClassification(
+    path,
+    ctx,
+    async (reqCtx, signal) => {
+      const text = await requestBody(path, reqCtx, signal, userAgent);
+      if (HTML_BODY_RE.test(text)) {
+        throw serviceUnavailable(
+          `SWPC feed returned HTML instead of JSON — likely rate-limited or unavailable.`,
+          { path },
+        );
       }
-      throw serviceUnavailable(
-        `Failed to parse SWPC feed JSON from ${path}.`,
-        { path },
-        { cause: err },
-      );
-    }
-  });
+      try {
+        return JSON.parse(text) as T;
+      } catch (err) {
+        // A bare NaN/Infinity token is a lexical error: the parse aborts before any
+        // value exists, so a reviver can never reach it. Repair only a body that has
+        // already failed — the happy path never pays for the scan, and these bodies
+        // reach 4.5 MB.
+        const repaired = nullOutNonFiniteTokens(text);
+        if (repaired !== text) {
+          const parsed = tryParseJson<T>(repaired);
+          if (parsed) return parsed.value;
+        }
+        throw serviceUnavailable(
+          `Failed to parse SWPC feed JSON from ${path}.`,
+          { path },
+          { cause: err },
+        );
+      }
+    },
+    options,
+  );
 }
 
 /**
@@ -361,20 +378,67 @@ function fetchFeed<T>(path: string, ctx: Context, userAgent: string): Promise<T>
  * `ServiceUnavailable` inside the retry closure and cost four attempts on a break no
  * retry can fix.
  */
-function fetchText(path: string, ctx: Context, userAgent: string): Promise<string> {
-  return withFeedClassification(path, ctx, async (reqCtx, signal) => {
-    const text = await requestBody(path, reqCtx, signal, userAgent);
-    if (HTML_BODY_RE.test(text)) {
-      throw serviceUnavailable(
-        `SWPC product returned HTML instead of text — likely rate-limited or unavailable.`,
-        { path },
-      );
-    }
-    return text;
-  });
+function fetchText(
+  path: string,
+  ctx: Context,
+  userAgent: string,
+  options?: FeedFetchOptions,
+): Promise<string> {
+  return withFeedClassification(
+    path,
+    ctx,
+    async (reqCtx, signal) => {
+      const text = await requestBody(path, reqCtx, signal, userAgent);
+      if (HTML_BODY_RE.test(text)) {
+        throw serviceUnavailable(
+          `SWPC product returned HTML instead of text — likely rate-limited or unavailable.`,
+          { path },
+        );
+      }
+      return text;
+    },
+    options,
+  );
+}
+
+/**
+ * Run a best-effort side-feed fetch: rethrow caller cancellation untouched, and convert
+ * every other failure into a logged `{ status: 'unavailable', reason }` result so the
+ * caller keeps its primary answer.
+ */
+async function fetchBestEffort<T>(
+  path: string,
+  ctx: Context,
+  warningMessage: string,
+  run: () => Promise<T>,
+): Promise<
+  | { ok: true; value: T }
+  | { ok: false; result: { status: 'unavailable'; reason: FeedFailureReason } }
+> {
+  try {
+    return { ok: true, value: await run() };
+  } catch (error) {
+    // The caller withdrew the request: a cancellation, never a degraded answer.
+    if (ctx.signal.aborted) throw error;
+    const reason: FeedFailureReason =
+      error instanceof McpError && error.data?.reason === 'feed_moved'
+        ? 'feed_moved'
+        : 'feed_unavailable';
+    ctx.log.warning(warningMessage, {
+      path,
+      reason,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return { ok: false, result: { status: 'unavailable', reason } };
+  }
 }
 
 // ── Normalization helpers ───────────────────────────────────────────────────
+
+/** Normalize CRLF and lone CR line endings to LF. */
+function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n?/g, '\n');
+}
 
 /** Parse an optional measurement or probability, preserving missing values as null. */
 function parseNum(s: string | number | null | undefined): number | null {
@@ -432,20 +496,20 @@ function byIsoAscending<K extends string>(
 }
 
 /** Three-letter month abbreviations used in SWPC product datetime lines. */
-const SWPC_MONTHS: Record<string, string> = {
-  jan: '01',
-  feb: '02',
-  mar: '03',
-  apr: '04',
-  may: '05',
-  jun: '06',
-  jul: '07',
-  aug: '08',
-  sep: '09',
-  oct: '10',
-  nov: '11',
-  dec: '12',
-};
+const SWPC_MONTHS = new Map<string, string>([
+  ['jan', '01'],
+  ['feb', '02'],
+  ['mar', '03'],
+  ['apr', '04'],
+  ['may', '05'],
+  ['jun', '06'],
+  ['jul', '07'],
+  ['aug', '08'],
+  ['sep', '09'],
+  ['oct', '10'],
+  ['nov', '11'],
+  ['dec', '12'],
+]);
 
 /**
  * Parse a SWPC product datetime ("2026 Jun 14 0600 UTC") to ISO 8601 UTC
@@ -458,10 +522,170 @@ function parseSwpcDatetime(raw: string): string | null {
   if (!m) return null;
   const [, year, monthAbbr, dayRaw, hhmm] = m;
   if (!(year && monthAbbr && dayRaw && hhmm)) return null;
-  const month = SWPC_MONTHS[monthAbbr.toLowerCase()];
+  const month = SWPC_MONTHS.get(monthAbbr.toLowerCase());
   if (!month) return null;
   const day = dayRaw.padStart(2, '0');
   return `${year}-${month}-${day}T${hhmm.slice(0, 2)}:${hhmm.slice(2, 4)}:00Z`;
+}
+
+/**
+ * Validate a calendar date (rejecting impossible dates like Feb 30 or Apr 31) and
+ * format it as `YYYY-MM-DD`, or null when invalid.
+ */
+function formatValidUtcDate(year: number, month: number, day: number): string | null {
+  if (
+    !Number.isInteger(year) ||
+    !Number.isInteger(month) ||
+    !Number.isInteger(day) ||
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31
+  ) {
+    return null;
+  }
+  const d = new Date(Date.UTC(year, month - 1, day));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() + 1 !== month || d.getUTCDate() !== day) {
+    return null;
+  }
+  return `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+/**
+ * Parse a provisional 1-minute estimated Kp value in `[0, 9]`, treating `0` as a valid
+ * quiet measurement and rejecting null, NaN, `-9999`, negatives, values `> 9`, and
+ * non-numeric types.
+ */
+function parseValidEstimatedKp(value: unknown): number | null {
+  if (value == null) return null;
+  const n =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && DECIMAL_SCALE_RE.test(value.trim())
+        ? Number(value)
+        : Number.NaN;
+  if (!Number.isFinite(n) || n < 0 || n > 9) return null;
+  return n === 0 ? 0 : n;
+}
+
+// ── Kp 1-minute / 27-day outlook / daily indices parsing ───────────────────
+
+/** Shape check for `/json/planetary_k_index_1m.json`: array of objects carrying non-blank `time_tag`. */
+const KpEstimated1mFeedSchema = z.array(z.looseObject({ time_tag: z.string().regex(/\S/) }));
+
+/**
+ * One data row of `/text/27-day-outlook.txt`: `YYYY Mon DD  F107  Ap  Kp`.
+ * Anchored and linear — every `\s+` sits between disjoint character classes.
+ */
+const OUTLOOK_ROW_RE = /^(\d{4})\s+([A-Za-z]{3})\s+(\d{1,2})\s+(-?\d+)\s+(-?\d+)\s+(-?\d+)$/;
+
+/**
+ * Parse SWPC's 27-day Space Weather Outlook Table (`/text/27-day-outlook.txt`).
+ * Returns null when the body carries zero valid forecast rows, which the caller raises
+ * as `feed_moved` outside `fetchText` so a shape break costs one attempt.
+ */
+function parseKpOutlook(raw: string): KpOutlook | null {
+  const body = normalizeLineEndings(raw);
+  const issuedRaw = body.match(ISSUED_LINE_RE)?.[1]?.trim();
+  const days: KpOutlookDay[] = [];
+
+  for (const line of body.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(':')) continue;
+    const m = trimmed.match(OUTLOOK_ROW_RE);
+    if (!m) continue;
+    const [, yearRaw, monthAbbr, dayRaw, f107Raw, apRaw, kpRaw] = m;
+    if (!(yearRaw && monthAbbr && dayRaw && f107Raw && apRaw && kpRaw)) continue;
+    const monthStr = SWPC_MONTHS.get(monthAbbr.toLowerCase());
+    if (!monthStr) continue;
+    const date = formatValidUtcDate(Number(yearRaw), Number(monthStr), Number(dayRaw));
+    if (!date) continue;
+    const f107Sfu = Number(f107Raw);
+    const apIndex = Number(apRaw);
+    const largestKp = Number(kpRaw);
+    if (f107Sfu < 0 || apIndex < 0 || largestKp < 0 || largestKp > 9) continue;
+    days.push({
+      date,
+      largestKp,
+      gScale: kpToGScale(largestKp),
+      apIndex,
+      f107Sfu,
+    });
+  }
+
+  if (days.length === 0) return null;
+
+  return {
+    issued: issuedRaw ? (parseSwpcDatetime(issuedRaw) ?? issuedRaw) : null,
+    days,
+  };
+}
+
+/** Date prefix + remainder of a `/text/daily-geomagnetic-indices.txt` row. Anchored, linear. */
+const DAILY_INDICES_ROW_RE = /^(\d{4})\s+(\d{1,2})\s+(\d{1,2})\s+(.+)$/;
+
+/** One numeric planetary K-index token in `daily-geomagnetic-indices.txt` (e.g. `0.67`, `-1.00`). */
+const DAILY_KP_TOKEN_RE = /^-?\d+(?:\.\d+)?$/;
+
+/**
+ * Parse SWPC's 30-day Daily Geomagnetic Data product (`/text/daily-geomagnetic-indices.txt`)
+ * into oldest-first 3-hour planetary Kp bins.
+ *
+ * Fredericksburg and College station columns (`%2d`) merge when `-1` appears (e.g.
+ * `0 0 0 0 0-1-1-1`), reducing the total token count on a row, while the planetary K-index
+ * column (`%6.2f`) always retains leading whitespace. Reading the date prefix and the last
+ * 8 whitespace-separated tokens handles both intact and merged station columns cleanly.
+ * Negative tokens (`-1.00`) map to `kp: null` (missing); rows with any token `> 9` or
+ * non-numeric are skipped. Returns null when zero valid rows parse.
+ */
+function parseKpDailyIndices(raw: string): KpObservation[] | null {
+  const body = normalizeLineEndings(raw);
+  const observations: KpObservation[] = [];
+
+  for (const line of body.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith(':')) continue;
+    const m = trimmed.match(DAILY_INDICES_ROW_RE);
+    if (!m) continue;
+    const [, yearRaw, monthRaw, dayRaw, rest] = m;
+    if (!(yearRaw && monthRaw && dayRaw && rest)) continue;
+    const date = formatValidUtcDate(Number(yearRaw), Number(monthRaw), Number(dayRaw));
+    if (!date) continue;
+
+    const restTokens = rest.split(/\s+/);
+    // At minimum planetary A + 8 planetary Kp values follow the date.
+    if (restTokens.length < 9) continue;
+    const kpTokens = restTokens.slice(-8);
+
+    const parsedValues: (number | null)[] = [];
+    for (const token of kpTokens) {
+      if (!DAILY_KP_TOKEN_RE.test(token)) break;
+      const n = Number(token);
+      if (!Number.isFinite(n) || n > 9) break;
+      parsedValues.push(n < 0 ? null : n === 0 ? 0 : n);
+    }
+    if (parsedValues.length !== 8) continue;
+
+    for (let slot = 0; slot < 8; slot++) {
+      const hour = String(slot * 3).padStart(2, '0');
+      const bin = {
+        timeTag: `${date}T${hour}:00:00Z`,
+        aRunning: null,
+        stationCount: null,
+        source: 'daily-geomagnetic-indices' as const,
+      };
+      const kp = parsedValues[slot] ?? null;
+      if (kp === null) {
+        observations.push({ ...bin, kp: null, gScale: null, auroraLatitude: null });
+      } else {
+        const gScale = kpToGScale(kp);
+        observations.push({ ...bin, kp, gScale, auroraLatitude: gScaleToAuroraLatitude(gScale) });
+      }
+    }
+  }
+
+  if (observations.length === 0) return null;
+  return observations.sort(byIsoAscending('timeTag'));
 }
 
 // ── Forecast Discussion parsing ─────────────────────────────────────────────
@@ -531,7 +755,7 @@ function blockText(lines: readonly string[], headerRe: RegExp): string | null {
  * prose.
  */
 function parseForecastDiscussion(raw: string): ForecastDiscussion | null {
-  const body = raw.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const body = normalizeLineEndings(raw);
   const lines = body.split('\n');
   const issuedRaw = body.match(ISSUED_LINE_RE)?.[1]?.trim();
 
@@ -663,6 +887,22 @@ const PREDICTED_DAY_ENTRY_RE = /\b([A-Za-z]{3})\s+(\d{1,2}):\s+(\S+)/g;
 const NO_STORM_LEVEL = 'none';
 
 /**
+ * Matches a K-index Alert's "Threshold Reached:" line ("YYYY Mon DD HHMM UTC").
+ * Line-anchored with bounded tokens and horizontal whitespace only so backtracking
+ * stays linear and matches never cross a line break.
+ */
+const THRESHOLD_REACHED_RE =
+  /^Threshold[ \t]+Reached:[ \t]*(\d{4})[ \t]+([A-Za-z]{3})[ \t]+(\d{1,2})[ \t]+(\d{4})[ \t]+UTC[ \t]*$/im;
+
+/**
+ * Matches a K-index Alert's "Synoptic Period:" line ("HHMM-HHMM", optional trailing
+ * "UTC" emitted in older SWPC bulletins). Line-anchored with fixed-width digit groups
+ * for linear-time matching.
+ */
+const SYNOPTIC_PERIOD_RE =
+  /^Synoptic[ \t]+Period:[ \t]*(\d{2})(\d{2})-(\d{2})(\d{2})(?:[ \t]+UTC)?[ \t]*$/im;
+
+/**
  * Extract the NOAA scale a product body states, e.g. "G1", "R2", "S1". Prefers the
  * explicit "NOAA Scale:" label and falls back to a Watch headline's "Category G<n>".
  * Returns null for products carrying neither — K4 warnings sit below the G-scale, and
@@ -767,7 +1007,7 @@ function parsePredictedDayEnd(message: string, issueDatetime: string): string | 
     if (entries.length === 0) break;
     for (const [, monthAbbr, dayRaw, level] of entries) {
       if (!(monthAbbr && dayRaw && level)) continue;
-      const month = SWPC_MONTHS[monthAbbr.toLowerCase()];
+      const month = SWPC_MONTHS.get(monthAbbr.toLowerCase());
       if (!month || level.toLowerCase() === NO_STORM_LEVEL) continue;
       lastStormDay = { month: Number(month), day: Number(dayRaw) };
     }
@@ -782,6 +1022,69 @@ function parsePredictedDayEnd(message: string, issueDatetime: string): string | 
   // 32nd into the next year — so the day-after arithmetic needs no calendar guard.
   const end = new Date(Date.UTC(year, lastStormDay.month - 1, lastStormDay.day + 1));
   // Match the label-parsed values, which carry no milliseconds.
+  return end.toISOString().replace(/\.000Z$/, 'Z');
+}
+
+/**
+ * Derive a validity end from a K-index Alert's "Synoptic Period:" (`HHMM-HHMM`,
+ * optional trailing `UTC`) anchored to the UTC calendar date of its "Threshold
+ * Reached:" line, as ISO 8601 UTC without milliseconds.
+ *
+ * The date comes from "Threshold Reached:" rather than `issueDatetime`: SWPC can issue
+ * an Alert minutes after its synoptic period ends (crossing UTC midnight on
+ * `2100-2400`), so reading the issue date would over-extend by 24 hours. `24:00` rolls
+ * to `00:00:00Z` the next UTC day via `Date.UTC` (handling month, year, and leap-year
+ * boundaries). Returns null when either line is absent, the calendar date wraps (e.g.
+ * Feb 30), the threshold clock is out of range, or the period bounds are invalid or not
+ * strictly increasing.
+ */
+function parseSynopticPeriodEnd(message: string): string | null {
+  const threshold = message.match(THRESHOLD_REACHED_RE);
+  const period = message.match(SYNOPTIC_PERIOD_RE);
+  if (!(threshold && period)) return null;
+
+  const [, yearRaw, monthAbbr, dayRaw, thresholdTimeRaw] = threshold;
+  const [, startHRaw, startMRaw, endHRaw, endMRaw] = period;
+  if (
+    !(
+      yearRaw &&
+      monthAbbr &&
+      dayRaw &&
+      thresholdTimeRaw &&
+      startHRaw &&
+      startMRaw &&
+      endHRaw &&
+      endMRaw
+    )
+  ) {
+    return null;
+  }
+
+  const monthStr = SWPC_MONTHS.get(monthAbbr.toLowerCase());
+  if (!monthStr) return null;
+
+  const year = Number(yearRaw);
+  const month = Number(monthStr);
+  const day = Number(dayRaw);
+  const thresholdH = Number(thresholdTimeRaw.slice(0, 2));
+  const thresholdM = Number(thresholdTimeRaw.slice(2, 4));
+  if (thresholdH > 23 || thresholdM > 59) return null;
+  if (!formatValidUtcDate(year, month, day)) return null;
+
+  const startH = Number(startHRaw);
+  const startM = Number(startMRaw);
+  const endH = Number(endHRaw);
+  const endM = Number(endMRaw);
+
+  const validStart = startH <= 23 && startM <= 59;
+  const validEnd = (endH === 24 && endM === 0) || (endH <= 23 && endM <= 59);
+  if (!validStart || !validEnd) return null;
+
+  const startMinutes = startH * 60 + startM;
+  const endMinutes = endH * 60 + endM;
+  if (endMinutes <= startMinutes) return null;
+
+  const end = new Date(Date.UTC(year, month - 1, day, endH, endM));
   return end.toISOString().replace(/\.000Z$/, 'Z');
 }
 
@@ -997,6 +1300,14 @@ interface RawProtonFlux {
   time_tag: string;
 }
 
+/** One record of the GOES integral electron feed; `flux` is null where `fetchFeed` repaired a `NaN`. */
+interface RawElectronFlux {
+  energy: string;
+  flux: number | null;
+  satellite: number;
+  time_tag: string;
+}
+
 interface RawAlert {
   issue_datetime: string;
   message: string;
@@ -1129,7 +1440,7 @@ export class SpaceWeatherService {
 
   // ── Kp Index ────────────────────────────────────────────────────────────
 
-  /** Fetch observed Kp index history. */
+  /** Fetch observed Kp index history (~7-day JSON product). */
   async getKpObserved(ctx: Context): Promise<KpObservation[]> {
     const raw = await fetchFeed<RawKpObserved[]>(
       '/products/noaa-planetary-k-index.json',
@@ -1141,6 +1452,7 @@ export class SpaceWeatherService {
         timeTag: normalizeSwpcTime(r.time_tag),
         aRunning: parseNum(r.a_running),
         stationCount: parseNum(r.station_count),
+        source: 'noaa-planetary-k-index' as const,
       };
       // A bin without a value stays a bin without a value: reading it as Kp 0 would
       // report a measured quiet G0 for an interval nothing was measured in.
@@ -1149,6 +1461,113 @@ export class SpaceWeatherService {
       const gScale = kpToGScale(kp);
       return { ...bin, kp, gScale, auroraLatitude: gScaleToAuroraLatitude(gScale) };
     });
+  }
+
+  /**
+   * Fetch provisional 1-minute estimated planetary Kp (`/json/planetary_k_index_1m.json`).
+   *
+   * Best-effort side feed (`maxRetries: 0`): rejects only on caller cancellation so a 503,
+   * timeout, or shape break degrades in one attempt and leaves the official 3-hour Kp and
+   * scales intact. Shape validation runs outside `fetchFeed`.
+   */
+  async getKpEstimated1m(ctx: Context): Promise<KpEstimated1mResult> {
+    const path = '/json/planetary_k_index_1m.json';
+    const fetched = await fetchBestEffort(
+      path,
+      ctx,
+      'SWPC 1-minute Kp feed unavailable; estimatedKp omitted',
+      () => fetchFeed<unknown>(path, ctx, this.userAgent, { maxRetries: 0 }),
+    );
+    if (!fetched.ok) return fetched.result;
+
+    const parsed = KpEstimated1mFeedSchema.safeParse(fetched.value);
+    if (!parsed.success) {
+      const [issue] = parsed.error.issues;
+      ctx.log.warning('SWPC 1-minute Kp feed not in documented shape; estimatedKp omitted', {
+        path,
+        reason: 'feed_moved',
+        issue: issue?.message,
+        at: issue?.path,
+      });
+      return { status: 'unavailable', reason: 'feed_moved' };
+    }
+
+    let newest: { estimatedKp: number; timeTag: string } | null = null;
+    for (const record of parsed.data) {
+      const kp = parseValidEstimatedKp(record.estimated_kp);
+      if (kp === null) continue;
+      const timeTag = normalizeSwpcTime(record.time_tag);
+      if (newest === null || timeTag >= newest.timeTag) {
+        newest = { estimatedKp: kp, timeTag };
+      }
+    }
+
+    if (newest === null) {
+      ctx.log.warning('SWPC 1-minute Kp feed carried no usable readings', {
+        path,
+        recordCount: parsed.data.length,
+      });
+      return { status: 'empty' };
+    }
+
+    return {
+      status: 'available',
+      observation: {
+        timeTag: newest.timeTag,
+        estimatedKp: newest.estimatedKp,
+        gScale: kpToGScale(newest.estimatedKp),
+      },
+    };
+  }
+
+  /**
+   * Fetch SWPC's 30-day Daily Geomagnetic Data text product
+   * (`/text/daily-geomagnetic-indices.txt`) for `window_days > 7`.
+   *
+   * Best-effort side feed (`maxRetries: 0`): rejects only on caller cancellation so a 503,
+   * timeout, or shape break degrades in one attempt and leaves the ~7-day JSON series
+   * intact with an enrichment notice.
+   */
+  async getKpDailyIndices(ctx: Context): Promise<KpDailyIndicesResult> {
+    const path = '/text/daily-geomagnetic-indices.txt';
+    const fetched = await fetchBestEffort(
+      path,
+      ctx,
+      'SWPC daily geomagnetic indices unavailable; falling back to JSON history',
+      () => fetchText(path, ctx, this.userAgent, { maxRetries: 0 }),
+    );
+    if (!fetched.ok) return fetched.result;
+
+    const observations = parseKpDailyIndices(fetched.value);
+    if (!observations) {
+      ctx.log.warning('SWPC daily geomagnetic indices carried no valid rows', {
+        path,
+        reason: 'feed_moved',
+        bytes: fetched.value.length,
+      });
+      return { status: 'unavailable', reason: 'feed_moved' };
+    }
+
+    return { status: 'available', observations };
+  }
+
+  /**
+   * Fetch SWPC's weekly 27-day Space Weather Outlook Table (`/text/27-day-outlook.txt`).
+   * Required leg when explicitly requested (`include_outlook: true`): uses the full retry
+   * ladder and raises `feed_moved` in one attempt if the body carries zero valid rows.
+   */
+  async getKpOutlook(ctx: Context): Promise<KpOutlook> {
+    const path = '/text/27-day-outlook.txt';
+    const text = await fetchText(path, ctx, this.userAgent);
+
+    const outlook = parseKpOutlook(text);
+    if (!outlook) {
+      throw feedFailure('feed_moved', 'SWPC 27-day outlook carried no valid forecast rows.', path, {
+        bytes: text.length,
+      });
+    }
+
+    return outlook;
   }
 
   /** Fetch Kp 3-day forecast. */
@@ -1308,23 +1727,13 @@ export class SpaceWeatherService {
    */
   async getFlareSourceRegions(ctx: Context): Promise<FlareRegionAttribution> {
     const path = '/json/edited_events.json';
-    let body: unknown;
-    try {
-      body = await fetchFeed<unknown>(path, ctx, this.userAgent);
-    } catch (error) {
-      // The caller withdrew the request: a cancellation, never a degraded answer.
-      if (ctx.signal.aborted) throw error;
-      const reason =
-        error instanceof McpError && error.data?.reason === 'feed_moved'
-          ? 'feed_moved'
-          : 'feed_unavailable';
-      ctx.log.warning('SWPC edited events unavailable; flare source regions omitted', {
-        path,
-        reason,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return { status: 'unavailable', reason };
-    }
+    const fetched = await fetchBestEffort(
+      path,
+      ctx,
+      'SWPC edited events unavailable; flare source regions omitted',
+      () => fetchFeed<unknown>(path, ctx, this.userAgent),
+    );
+    if (!fetched.ok) return fetched.result;
 
     const unexpectedShape = (error: z.ZodError): FlareRegionAttribution => {
       const [issue] = error.issues;
@@ -1339,7 +1748,7 @@ export class SpaceWeatherService {
       );
       return { status: 'unavailable', reason: 'feed_moved' };
     };
-    const records = EditedEventsSchema.safeParse(body);
+    const records = EditedEventsSchema.safeParse(fetched.value);
     if (!records.success) return unexpectedShape(records.error);
 
     const regionsByKey = new Map<string, number | null>();
@@ -1501,6 +1910,49 @@ export class SpaceWeatherService {
     });
   }
 
+  /**
+   * Fetch GOES primary integral electron flux (≥2 MeV channel) for the chosen span,
+   * ordered oldest-first.
+   *
+   * Keeps only `>=2 MeV` records with a finite, non-negative flux (dropping `null`,
+   * repaired `NaN`/`Infinity`, `-9999`, and negative sensor fills while preserving `0`).
+   * The `1-day` and `3-day` feeds are byte-identical tails of `7-day`, so callers pick
+   * one span per request and derive both latest reading and window stats from it.
+   */
+  async getElectronFlux(ctx: Context, span: ElectronFeedSpan = '1-day'): Promise<ElectronFlux[]> {
+    const path = `/json/goes/primary/integral-electrons-${span}.json`;
+    const raw = await fetchFeed<unknown>(path, ctx, this.userAgent);
+    if (!Array.isArray(raw)) {
+      throw feedFailure('feed_moved', 'SWPC electron flux feed did not return an array.', path);
+    }
+    return raw
+      .flatMap((entry) => {
+        if (!entry || typeof entry !== 'object') return [];
+        const r = entry as Partial<RawElectronFlux>;
+        const fluxPfu = parseNum(r.flux);
+        if (
+          r.energy !== '>=2 MeV' ||
+          typeof r.time_tag !== 'string' ||
+          !r.time_tag.trim() ||
+          typeof r.satellite !== 'number' ||
+          !Number.isFinite(r.satellite) ||
+          fluxPfu === null ||
+          fluxPfu < 0
+        ) {
+          return [];
+        }
+        return [
+          {
+            timeTag: normalizeSwpcTime(r.time_tag),
+            satellite: r.satellite,
+            fluxPfu: fluxPfu === 0 ? 0 : fluxPfu,
+            energy: r.energy,
+          },
+        ];
+      })
+      .sort(byIsoAscending('timeTag'));
+  }
+
   // ── Alerts ──────────────────────────────────────────────────────────────
 
   /** Fetch SWPC alerts, watches, and warnings. */
@@ -1510,7 +1962,7 @@ export class SpaceWeatherService {
       const id = r.product_id ?? '';
       // Normalize line endings once: every parse below reads this text, and it is the
       // body callers receive.
-      const message = (r.message ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+      const message = normalizeLineEndings(r.message ?? '').trim();
       // The product_id field in the feed is a 4-char abbreviated code (e.g. "K04W").
       // The full message code (e.g. "WARK04") lives in the message body as:
       //   "Space Weather Message Code: WARK04"
@@ -1526,13 +1978,15 @@ export class SpaceWeatherService {
       // contract says ISO 8601; raw feed values break string comparisons with ISO cutoffs).
       // The predicted-day derivation below also reads it, for the year its days omit.
       const issueDatetime = normalizeSwpcTime(r.issue_datetime ?? '');
+      const productType = parseProductType(msgCode);
+      const cancelled = CANCEL_RE.test(message);
       return {
         productId: id,
         messageCode: msgCode,
-        productType: parseProductType(msgCode),
+        productType,
         level: parseLevel(msgCode, noaaScale),
         noaaScale,
-        cancelled: CANCEL_RE.test(message),
+        cancelled,
         serialNumber: message.match(SERIAL_RE)?.[1] ?? null,
         cancelsSerialNumber: message.match(CANCEL_SERIAL_RE)?.[1] ?? null,
         cancelsOriginalIssueDatetime: parseValidity(message, ORIGINAL_ISSUE_TIME_RE),
@@ -1547,11 +2001,13 @@ export class SpaceWeatherService {
         // and Alerts/Summaries use "Begin/End Time". Products with no such line
         // keep null.
         validFrom: parseValidity(message, /(?:Valid\s+From|Begin\s+Time):\s*([^\r\n]+)/i),
-        // A Watch carries no end label at all, so fall back to the end its per-day
-        // storm outlook implies. A stated label always wins over the derivation.
+        // A Watch carries no end label, so fall back to its per-day storm outlook;
+        // a non-cancelled K-index Alert falls back to its synoptic period end on the
+        // Threshold Reached UTC date. A stated label always wins over derivation.
         validTo:
           parseValidity(message, /(?:Valid\s+To|Now\s+Valid\s+Until|End\s+Time):\s*([^\r\n]+)/i) ??
-          parsePredictedDayEnd(message, issueDatetime),
+          parsePredictedDayEnd(message, issueDatetime) ??
+          (!cancelled && productType === 'Alert' ? parseSynopticPeriodEnd(message) : null),
       };
     });
   }

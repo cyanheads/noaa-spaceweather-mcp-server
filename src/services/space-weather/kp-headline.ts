@@ -6,7 +6,12 @@
  */
 
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import type { KpObservation, MeasuredKpObservation } from './types.js';
+import type {
+  FeedFailureReason,
+  KpEstimated1mResult,
+  KpObservation,
+  MeasuredKpObservation,
+} from './types.js';
 
 /** Render upstream time tags as one comma-separated, Markdown-inert run. */
 export function timeTagList(tags: readonly string[]): string {
@@ -22,6 +27,63 @@ export interface KpHeadline {
   currentKpTimeTag: string | null;
   /** Time tags of the bins without a Kp value, oldest first. */
   kpUnavailableBins: string[];
+}
+
+/** Provisional 1-minute estimated Kp fields; all three are null together when unavailable. */
+export interface KpEstimated1mFields {
+  estimatedGScale: number | null;
+  estimatedKp: number | null;
+  estimatedKpTimeTag: string | null;
+}
+
+const ESTIMATED_KP_UNAVAILABLE: Record<FeedFailureReason, string> = {
+  feed_unavailable:
+    "Provisional 1-minute estimated Kp is unavailable: SWPC's 1-minute Kp feed failed or timed out. Retry in 30–60 seconds.",
+  feed_moved:
+    "Provisional 1-minute estimated Kp is unavailable: SWPC's 1-minute Kp feed no longer answers at its path or in its documented shape. Retrying will not help.",
+};
+
+const ESTIMATED_KP_EMPTY =
+  "Provisional 1-minute estimated Kp is unavailable: SWPC's 1-minute Kp feed returned no usable readings.";
+
+/**
+ * Project the 1-minute estimated Kp service result onto the three output fields shared
+ * by both Kp-reading tools, plus an enrichment notice when unavailable or empty.
+ */
+export function kpEstimated1mFields(result: KpEstimated1mResult): {
+  fields: KpEstimated1mFields;
+  notice: string | null;
+} {
+  if (result.status === 'available') {
+    return {
+      fields: {
+        estimatedKp: result.observation.estimatedKp,
+        estimatedKpTimeTag: result.observation.timeTag,
+        estimatedGScale: result.observation.gScale,
+      },
+      notice: null,
+    };
+  }
+  return {
+    fields: {
+      estimatedKp: null,
+      estimatedKpTimeTag: null,
+      estimatedGScale: null,
+    },
+    notice:
+      result.status === 'empty' ? ESTIMATED_KP_EMPTY : ESTIMATED_KP_UNAVAILABLE[result.reason],
+  };
+}
+
+/** Render the provisional 1-minute estimated Kp line; each field renders on its own. */
+export function formatEstimatedKpLine(fields: KpEstimated1mFields): string {
+  return [
+    `**1-min Estimated Kp (provisional):** ${fields.estimatedKp ?? 'unavailable'}`,
+    fields.estimatedGScale === null ? '' : ` (G${fields.estimatedGScale})`,
+    fields.estimatedKpTimeTag === null
+      ? ''
+      : `, at ${escapeMarkdownInline(fields.estimatedKpTimeTag)}`,
+  ].join('');
 }
 
 /**

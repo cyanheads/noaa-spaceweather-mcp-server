@@ -187,6 +187,31 @@ describe('alert continuation chains', () => {
     });
   });
 
+  it('never uses validFrom to disambiguate a CONTINUED ALERT with multiple earlier candidates (#62)', async () => {
+    const sharedValidFrom = '2026-11-15T05:00:00Z';
+    useAlerts([
+      electronAlert({
+        serialNumber: '3777',
+        issueDatetime: '2026-11-16T06:28:16.430Z',
+        continuesSerialNumber: '3776',
+        validFrom: sharedValidFrom,
+      }),
+      electronAlert({
+        serialNumber: '3776',
+        issueDatetime: '2026-11-15T05:16:57.317Z',
+        validFrom: sharedValidFrom,
+      }),
+      electronAlert({
+        serialNumber: '3776',
+        issueDatetime: '2026-11-12T05:16:57.317Z',
+        validFrom: '2026-11-12T05:00:00Z',
+      }),
+    ]);
+    const result = await runToolContract(getAlerts, { max_age_hours: 720 });
+    expect(result.structuredContent).toMatchObject({ totalCount: 3 });
+    expect(result.structuredContent).not.toHaveProperty('exclusions');
+  });
+
   it('keeps replacement when the chain head expires, with agedOut and cancelledBySerial precedence', async () => {
     useAlerts([
       { ...chain[0]!, validTo: '2026-11-20T00:00:00Z' },
@@ -363,18 +388,79 @@ describe('warning extension chains (#53)', () => {
     expect(contentText(result)).not.toContain('**Excluded:**');
   });
 
-  it('leaves both candidates in place when the named serial was issued twice before the extension', async () => {
-    // WARK05 2171 went out on Jan 12 and again on Jan 16; 2172 names 2171 without saying which.
+  it('disambiguates a reused Warning serial by unique validFrom match (#62)', async () => {
+    // WARK05 2171 went out on Jan 12 (Valid From Jan 12 2245) and again on Jan 16
+    // (Valid From Jan 16 1525); extension 2172 restates Jan 16 1525.
     replay(WARK05_REUSED_SERIAL_EXTENSION, '2026-01-16T20:50:00Z');
 
-    const result = await runToolContract(getAlerts, {});
-    expect(result.structuredContent).toMatchObject({
-      alerts: [
-        { serialNumber: '2172' },
-        { serialNumber: '2171', issueDatetime: '2026-01-16T15:23:52.300Z' },
-      ],
-      exclusions: { agedOut: 1, continued: 0 },
+    const active = await runToolContract(getAlerts, {});
+    expect(returned(active)).toEqual(['WARK05/2172']);
+    expect(active.structuredContent).toMatchObject({
+      totalCount: 1,
+      exclusions: { agedOut: 1, continued: 1, validityElapsed: 0 },
     });
+    expect(contentText(active)).toContain('**Excluded:** 1 agedOut, 1 continued');
+    expect(contentText(active)).toContain('**Serial:** 2172');
+    expect(contentText(active)).not.toContain('**Serial:** 2171');
+
+    const wide = await runToolContract(getAlerts, { max_age_hours: 720 });
+    expect(returned(wide)).toEqual(['WARK05/2172']);
+    expect(wide.structuredContent).toMatchObject({
+      totalCount: 1,
+      exclusions: { agedOut: 0, continued: 1, validityElapsed: 1 },
+    });
+
+    const history = await runToolContract(getAlerts, { active_only: false, max_age_hours: 720 });
+    expect(returned(history)).toEqual(['WARK05/2172', 'WARK05/2171', 'WARK05/2171']);
+    expect(history.structuredContent).not.toHaveProperty('exclusions');
+  });
+
+  it('walks a two-extension chain rooted on a reused Warning serial (#62)', async () => {
+    const secondExtension: RawAlertRecord = {
+      product_id: 'K05W',
+      issue_datetime: '2026-01-17 02:30:00.000',
+      message:
+        'Space Weather Message Code: WARK05\r\nSerial Number: 2173\r\nIssue Time: 2026 Jan 17 0230 UTC\r\n\r\nEXTENDED WARNING: Geomagnetic K-index of 5 expected\r\nExtension to Serial Number: 2172\r\nValid From: 2026 Jan 16 1525 UTC\r\nNow Valid Until: 2026 Jan 17 0900 UTC\r\nWarning Condition: Persistence\r\n',
+    };
+    replay([secondExtension, ...WARK05_REUSED_SERIAL_EXTENSION], '2026-01-17T03:30:00Z');
+
+    const active = await runToolContract(getAlerts, {});
+    expect(returned(active)).toEqual(['WARK05/2173']);
+    expect(active.structuredContent).toMatchObject({
+      totalCount: 1,
+      exclusions: { agedOut: 1, continued: 2, validityElapsed: 0 },
+    });
+
+    const wide = await runToolContract(getAlerts, { max_age_hours: 720 });
+    expect(returned(wide)).toEqual(['WARK05/2173']);
+    expect(wide.structuredContent).toMatchObject({
+      totalCount: 1,
+      exclusions: { agedOut: 0, continued: 2, validityElapsed: 1 },
+    });
+  });
+
+  it('keeps a Valid-From-matched predecessor continued when its extension head is cancelled (#62)', async () => {
+    const cancelHead: RawAlertRecord = {
+      product_id: 'K05W',
+      issue_datetime: '2026-01-16 22:00:00.000',
+      message:
+        'Space Weather Message Code: WARK05\r\nSerial Number: 2173\r\nIssue Time: 2026 Jan 16 2200 UTC\r\n\r\nCANCEL WARNING: Geomagnetic K-index of 5 expected\r\nCancel Serial Number: 2172\r\nOriginal Issue Time: 2026 Jan 16 1523 UTC\r\n',
+    };
+    replay([cancelHead, ...WARK05_REUSED_SERIAL_EXTENSION], '2026-01-16T22:10:00Z');
+
+    const active = await runToolContract(getAlerts, {});
+    expect(active.structuredContent).toMatchObject({
+      totalCount: 0,
+      alerts: [],
+      exclusions: {
+        agedOut: 1,
+        cancellationRecord: 1,
+        cancelledBySerial: 1,
+        continued: 1,
+        validityElapsed: 0,
+      },
+    });
+    expect(contentText(active)).toContain('_No active alerts._');
   });
 
   describe('on parsed records', () => {
@@ -407,19 +493,186 @@ describe('warning extension chains (#53)', () => {
       expect(result.structuredContent).toMatchObject({ exclusions: { continued: 1 } });
     });
 
+    it('links a unique earlier Warning without requiring validFrom equality and ignores later serial reuse (#62)', async () => {
+      serve([
+        target({
+          serialNumber: '5456',
+          issueDatetime: '2026-11-19T01:45:00Z',
+          validFrom: '2026-11-19T01:40:00Z',
+        }),
+        { ...extension, validFrom: null },
+        target({ validFrom: '2026-11-19T00:40:00Z' }),
+      ]);
+      const result = await runToolContract(getAlerts, {});
+      expect(returned(result)).toEqual(['WARK04/5456', 'WARK04/5457']);
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 2,
+        alerts: [
+          { serialNumber: '5456', issueDatetime: '2026-11-19T01:45:00Z' },
+          { serialNumber: '5457' },
+        ],
+        exclusions: { continued: 1 },
+      });
+    });
+
     it.each([
-      ['missing', []],
-      ['ambiguous', [target(), target({ issueDatetime: '2026-11-18T22:00:00Z' })]],
-      ['same-time', [target({ issueDatetime: extension.issueDatetime })]],
-      ['later', [target({ issueDatetime: '2026-11-19T01:30:00Z' })]],
-      ['cross-code', [target({ messageCode: 'WARK05' })]],
-      ['non-Warning', [target({ productType: 'Alert' })]],
-      ['independent same-code', [target({ serialNumber: '5455' })]],
-    ] as const)('keeps an extension and any %s targets', async (_label, targets) => {
-      serve([extension, ...targets]);
+      ['missing', extension, []],
+      [
+        'ambiguous (tied validFrom)',
+        extension,
+        [target(), target({ issueDatetime: '2026-11-18T22:00:00Z' })],
+      ],
+      [
+        'ambiguous (zero validFrom match)',
+        { ...extension, validFrom: '2026-11-19T00:40:00Z' },
+        [
+          target({ validFrom: '2026-11-18T12:00:00Z' }),
+          target({ issueDatetime: '2026-11-18T22:00:00Z', validFrom: '2026-11-18T21:00:00Z' }),
+        ],
+      ],
+      [
+        'ambiguous (extension validFrom is null)',
+        { ...extension, validFrom: null },
+        [
+          target({ validFrom: null }),
+          target({ issueDatetime: '2026-11-18T22:00:00Z', validFrom: '2026-11-18T21:00:00Z' }),
+        ],
+      ],
+      ['same-time', extension, [target({ issueDatetime: extension.issueDatetime })]],
+      ['later', extension, [target({ issueDatetime: '2026-11-19T01:30:00Z' })]],
+      ['cross-code', extension, [target({ messageCode: 'WARK05' })]],
+      ['non-Warning', extension, [target({ productType: 'Alert' })]],
+      ['independent same-code', extension, [target({ serialNumber: '5455' })]],
+    ] as const)('keeps an extension and any %s targets', async (_label, ext, targets) => {
+      serve([ext, ...targets]);
       const result = await runToolContract(getAlerts, {});
       expect(result.structuredContent).toMatchObject({ totalCount: 1 + targets.length });
       expect(result.structuredContent).not.toHaveProperty('exclusions');
+    });
+  });
+
+  describe('K-index alert synoptic period expiry (#65)', () => {
+    const LIVE_DEC12_SAMPLE: readonly RawAlertRecord[] = [
+      {
+        product_id: 'K04A',
+        issue_datetime: '2026-12-12 05:23:33.830',
+        message:
+          'Space Weather Message Code: ALTK04\r\nSerial Number: 2700\r\nIssue Time: 2026 Dec 12 0523 UTC\r\n\r\nALERT: Geomagnetic K-index of 4 \nThreshold Reached: 2026 Dec 12 0523 UTC\nSynoptic Period: 0300-0600\nActive Warning: YES\nComment: \r\n',
+      },
+      {
+        product_id: 'K04W',
+        issue_datetime: '2026-12-12 05:22:00.837',
+        message:
+          'Space Weather Message Code: WARK04\r\nSerial Number: 5463\r\nIssue Time: 2026 Dec 12 0522 UTC\r\n\r\nWARNING: Geomagnetic K-index of 4 expected \nValid From: 2026 Dec 12 0521 UTC\nValid To: 2026 Dec 12 1500 UTC\nWarning Conditions: Onset\nComment: \r\n',
+      },
+      {
+        product_id: 'TIVA',
+        issue_datetime: '2026-12-12 02:25:36.583',
+        message:
+          'Space Weather Message Code: ALTTP4\r\nSerial Number: 721\r\nIssue Time: 2026 Dec 12 0225 UTC\r\n\r\nALERT: Type IV Radio Emission \nBegin Time: 2026 Dec 12 0100 UTC\nComment: ',
+      },
+      {
+        product_id: 'TIIA',
+        issue_datetime: '2026-12-12 00:47:01.560',
+        message:
+          'Space Weather Message Code: ALTTP2\r\nSerial Number: 1536\r\nIssue Time: 2026 Dec 12 0047 UTC\r\n\r\nALERT: Type II Radio Emission \nBegin Time: 2026 Dec 12 0035 UTC\nEstimate Velocity: 1161 km/s\nComment: ',
+      },
+    ];
+
+    const LIVE_NOV28_SAMPLE: readonly RawAlertRecord[] = [
+      {
+        // Issued 3m58s after its 1800-2100 synoptic period ended (validTo < issueDatetime).
+        product_id: 'K05A',
+        issue_datetime: '2026-11-28 21:03:58.637',
+        message:
+          'Space Weather Message Code: ALTK05\r\nSerial Number: 2064\r\nIssue Time: 2026 Nov 28 2103 UTC\r\n\r\nALERT: Geomagnetic K-index of 5 \nThreshold Reached: 2026 Nov 28 2059 UTC\nSynoptic Period: 1800-2100\nActive Warning: YES\nNoaa Scale: G1 - Minor\nComment: \r\n',
+      },
+      {
+        product_id: 'K04A',
+        issue_datetime: '2026-11-28 01:17:48.273',
+        message:
+          'Space Weather Message Code: ALTK04\r\nSerial Number: 2699\r\nIssue Time: 2026 Nov 28 0117 UTC\r\n\r\nALERT: Geomagnetic K-index of 4 \nThreshold Reached: 2026 Nov 28 0105 UTC\nSynoptic Period: 0000-0300\nActive Warning: YES\nComment: \r\n',
+      },
+      {
+        product_id: 'K05W',
+        issue_datetime: '2026-11-28 19:25:01.183',
+        message:
+          'Space Weather Message Code: WARK05\r\nSerial Number: 2277\r\nIssue Time: 2026 Nov 28 1925 UTC\r\n\r\nWARNING: Geomagnetic K-index of 5 expected \nValid From: 2026 Nov 28 1922 UTC\nValid To: 2026 Nov 29 0600 UTC\nWarning Conditions: Onset\nNoaa Scale: G1 - Minor\n',
+      },
+      {
+        product_id: 'EF3A',
+        issue_datetime: '2026-11-29 13:38:38.850',
+        message:
+          'Space Weather Message Code: ALTEF3\r\nSerial Number: 3779\r\nIssue Time: 2026 Nov 29 1338 UTC\r\n\r\nALERT: Electron 2MeV Integral Flux exceeded 1,000pfu \nThreshold Reached: 2026 Nov 29 1320 UTC\nStation: GOES-19\nComment: ',
+      },
+    ];
+
+    it('keeps ALTK04 active through now === validTo and excludes it as validityElapsed once now > validTo', async () => {
+      // Exact end boundary: 06:00:00Z — ALTK04 2700 is still active and renders Valid To.
+      replay(LIVE_DEC12_SAMPLE, '2026-12-12T06:00:00Z');
+      const atEnd = await runToolContract(getAlerts, {});
+      expect(returned(atEnd)).toEqual(['ALTK04/2700', 'WARK04/5463', 'ALTTP4/721', 'ALTTP2/1536']);
+      expect(atEnd.structuredContent).toMatchObject({
+        totalCount: 4,
+        alerts: [
+          { messageCode: 'ALTK04', serialNumber: '2700', validTo: '2026-12-12T06:00:00Z' },
+          { messageCode: 'WARK04', serialNumber: '5463', validTo: '2026-12-12T15:00:00Z' },
+          { messageCode: 'ALTTP4', serialNumber: '721', validTo: null },
+          { messageCode: 'ALTTP2', serialNumber: '1536', validTo: null },
+        ],
+      });
+      expect(atEnd.structuredContent).not.toHaveProperty('exclusions');
+      expect(contentText(atEnd)).toContain('**Valid To:** 2026-12-12T06:00:00Z');
+
+      // 1 second past synoptic end: ALTK04 drops as validityElapsed; Warning and open Alerts stay.
+      vi.setSystemTime(new Date('2026-12-12T06:00:01Z'));
+      const afterEnd = await runToolContract(getAlerts, {});
+      expect(returned(afterEnd)).toEqual(['WARK04/5463', 'ALTTP4/721', 'ALTTP2/1536']);
+      expect(afterEnd.structuredContent).toMatchObject({
+        totalCount: 3,
+        exclusions: { validityElapsed: 1 },
+      });
+      expect(contentText(afterEnd)).toContain('**Excluded:** 1 validityElapsed');
+
+      // 2026-12-13 17:20Z: both ALTK04 and WARK04 drop as validityElapsed; ALTTP4/ALTTP2 stay active.
+      vi.setSystemTime(new Date('2026-12-13T17:20:00Z'));
+      const nextDay = await runToolContract(getAlerts, {});
+      expect(returned(nextDay)).toEqual(['ALTTP4/721', 'ALTTP2/1536']);
+      expect(nextDay.structuredContent).toMatchObject({
+        totalCount: 2,
+        exclusions: { validityElapsed: 2 },
+      });
+    });
+
+    it('drops ALTK05 as validityElapsed even when validTo precedes issueDatetime, and returns it in history', async () => {
+      replay(LIVE_NOV28_SAMPLE, '2026-12-02T04:13:59Z');
+
+      const active = await runToolContract(getAlerts, { max_age_hours: 120 });
+      expect(returned(active)).toEqual(['ALTEF3/3779']);
+      expect(active.structuredContent).toMatchObject({
+        totalCount: 1,
+        exclusions: { validityElapsed: 3 },
+      });
+      expect(contentText(active)).toContain('**Excluded:** 3 validityElapsed');
+
+      const history = await runToolContract(getAlerts, { active_only: false, max_age_hours: 120 });
+      expect(returned(history)).toEqual([
+        'ALTK05/2064',
+        'ALTK04/2699',
+        'WARK05/2277',
+        'ALTEF3/3779',
+      ]);
+      expect(history.structuredContent).toMatchObject({
+        alerts: [
+          { messageCode: 'ALTK05', serialNumber: '2064', validTo: '2026-11-28T21:00:00Z' },
+          { messageCode: 'ALTK04', serialNumber: '2699', validTo: '2026-11-28T03:00:00Z' },
+          { messageCode: 'WARK05', serialNumber: '2277', validTo: '2026-11-29T06:00:00Z' },
+          { messageCode: 'ALTEF3', serialNumber: '3779', validTo: null },
+        ],
+      });
+      expect(history.structuredContent).not.toHaveProperty('exclusions');
+      expect(contentText(history)).toContain('**Valid To:** 2026-11-28T21:00:00Z');
+      expect(contentText(history)).toContain('**Valid To:** 2026-11-28T03:00:00Z');
     });
   });
 });

@@ -21,7 +21,12 @@ type ToolResult = Awaited<ReturnType<typeof runToolContract>>;
 const BASE_URL = 'https://services.swpc.noaa.gov';
 const OBSERVED_PATH = '/products/noaa-planetary-k-index.json';
 const FORECAST_PATH = '/products/noaa-planetary-k-index-forecast.json';
+const ESTIMATED_1M_PATH = '/json/planetary_k_index_1m.json';
+const DAILY_INDICES_PATH = '/text/daily-geomagnetic-indices.txt';
 const SCALES_PATH = '/products/noaa-scales.json';
+
+const DEFAULT_ESTIMATED_1M =
+  '[{"time_tag":"2026-11-29T15:57:00","kp_index":3,"estimated_kp":3.00,"kp":"3Z"}]';
 
 /** Clock for every case: the default 1-day window starts at 2026-11-28T16:00:00Z. */
 const NOW = new Date('2026-11-29T16:00:00Z');
@@ -68,8 +73,14 @@ let bodies: Record<string, string> = {};
 const realFetch = globalThis.fetch;
 
 /** Serve raw feed text verbatim, so bare `NaN` tokens reach the service's repair path. */
-function serve(observed: string, forecast = '[]'): void {
-  bodies = { [OBSERVED_PATH]: observed, [FORECAST_PATH]: forecast, [SCALES_PATH]: SCALES_BODY };
+function serve(observed: string, forecast = '[]', extra: Record<string, string> = {}): void {
+  bodies = {
+    [OBSERVED_PATH]: observed,
+    [FORECAST_PATH]: forecast,
+    [ESTIMATED_1M_PATH]: DEFAULT_ESTIMATED_1M,
+    [SCALES_PATH]: SCALES_BODY,
+    ...extra,
+  };
 }
 
 function textOf(result: ToolResult): string {
@@ -153,6 +164,7 @@ describe('Kp bins without a value (#55)', () => {
             gScale: 0,
             gLabel: 'G0',
             auroraLatitude: QUIET,
+            source: 'noaa-planetary-k-index',
           },
         ],
         observedCount: 1,
@@ -258,5 +270,52 @@ describe('Kp bins without a value (#55)', () => {
       currentKpTimeTag: '2026-11-27T09:00:00Z',
       kpUnavailableBins: ['2026-11-27T12:00:00Z'],
     });
+  });
+
+  it('lists historical daily -1.00 gaps in kpUnavailableBins while excluding today trailing -1.00 placeholders (#69)', async () => {
+    const dailyBody = [
+      ':Product: Daily Geomagnetic Data          DGD.txt',
+      ':Issued: 1530 UT 29 Nov 2026',
+      '#  Date        A     K-indices        A     K-indices        A     K-indices',
+      // Historical day strictly older than JSON with a genuine -1.00 gap at 06:00Z
+      '2026 11 19     8  4 2 1 1 2 2 2 1    14  3 2 1 2 5 4 2 0    14   5.00  2.67 -1.00  1.33  2.00  2.67  3.00  1.33',
+      // Today (NOW = 2026-11-29T16:00:00Z): merged station columns + trailing -1.00 for 15:00/18:00/21:00Z
+      '2026 11 29    -1  0 0 0 0 0-1-1-1    -1  0 0 0 0 0-1-1-1     2   1.00  2.00  3.00  3.33  0.00 -1.00 -1.00 -1.00',
+    ].join('\n');
+
+    serve(`[${MEASURED_0900}]`, '[]', { [DAILY_INDICES_PATH]: dailyBody });
+
+    const kp = await runToolContract(getKpIndex, { window_days: 30 });
+    const data = structured(kp);
+
+    expect(data.kpUnavailableBins).toEqual(['2026-11-19T06:00:00Z']);
+    // Today's trailing -1.00 bins (15:00/18:00/21:00Z) must NOT appear in kpUnavailableBins or observed.
+    expect(data.kpUnavailableBins).not.toContain('2026-11-29T15:00:00Z');
+    expect(data.kpUnavailableBins).not.toContain('2026-11-29T18:00:00Z');
+    expect(data.kpUnavailableBins).not.toContain('2026-11-29T21:00:00Z');
+    const obs = data.observed as { source: string; timeTag: string }[];
+    expect(obs.filter((b) => b.source === 'daily-geomagnetic-indices')).toHaveLength(10);
+    expect(obs.filter((b) => b.source === 'noaa-planetary-k-index')).toHaveLength(1);
+    expect(obs.at(-1)?.timeTag).toBe('2026-11-29T09:00:00Z');
+  });
+
+  it('skips in-progress and future daily -1.00 bins when the JSON observed feed is empty (#69)', async () => {
+    // NOW is 2026-11-29T16:00:00Z:
+    // - 12:00Z ended at 15:00Z <= 16:00Z -> genuine completed gap (included in kpUnavailableBins)
+    // - 15:00Z ends at 18:00Z > 16:00Z  -> in-progress placeholder (excluded)
+    // - 18:00Z, 21:00Z                  -> future placeholders (excluded)
+    const dailyBody = [
+      ':Product: Daily Geomagnetic Data          DGD.txt',
+      '2026 11 29    -1  0 0 0 0-1-1-1-1    -1  0 0 0 0-1-1-1-1     2   1.00  2.00  3.00  3.33 -1.00 -1.00 -1.00 -1.00',
+    ].join('\n');
+
+    serve('[]', '[]', { [DAILY_INDICES_PATH]: dailyBody });
+
+    const kp = await runToolContract(getKpIndex, { window_days: 10 });
+    const data = structured(kp);
+
+    expect(data.kpUnavailableBins).toEqual(['2026-11-29T12:00:00Z']);
+    expect(data.currentKp).toBe(3.33);
+    expect(data.currentKpTimeTag).toBe('2026-11-29T09:00:00Z');
   });
 });

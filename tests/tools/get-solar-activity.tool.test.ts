@@ -7,6 +7,7 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
+  ElectronFlux,
   F107Observation,
   ProtonFlux,
   SolarProbabilities,
@@ -26,7 +27,7 @@ import { getSpaceWeatherService } from '@/services/space-weather/space-weather-s
 const mockGetSpaceWeatherService = vi.mocked(getSpaceWeatherService);
 
 /**
- * Service double with all six composed feeds stubbed empty. Each case overrides
+ * Service double with all seven composed feeds stubbed empty. Each case overrides
  * only the feeds it cares about, so a new feed on the handler doesn't have to be
  * threaded through every existing setup.
  */
@@ -37,6 +38,7 @@ function makeSvc(overrides: Record<string, unknown> = {}) {
     getF107: vi.fn().mockResolvedValue(null),
     getSolarProbabilities: vi.fn().mockResolvedValue([]),
     getProtonFlux: vi.fn().mockResolvedValue([]),
+    getElectronFlux: vi.fn().mockResolvedValue([]),
     getSolarRegions: vi.fn().mockResolvedValue([]),
     ...overrides,
   };
@@ -64,6 +66,20 @@ function makeProtonReading(flux: number): ProtonFlux {
     satellite: 18,
     fluxPfu: flux,
     energy: '>=10 MeV',
+  };
+}
+
+function makeElectronReading(
+  timeTag: string,
+  flux: number,
+  overrides: Partial<ElectronFlux> = {},
+): ElectronFlux {
+  return {
+    timeTag,
+    satellite: 19,
+    fluxPfu: flux,
+    energy: '>=2 MeV',
+    ...overrides,
   };
 }
 
@@ -305,6 +321,13 @@ describe('getSolarActivity', () => {
         fluxPfu: 150,
         sScale: 2,
         energy: '>=10 MeV',
+      },
+      latestElectron: {
+        timeTag: '2026-06-04T14:00:00Z',
+        fluxPfu: 1212.1,
+        energy: '>=2 MeV',
+        satellite: 19,
+        alertThresholdPfu: 1000,
       },
       sScale: 2,
       sScaleText: 'S2 moderate radiation storm',
@@ -886,6 +909,7 @@ describe('getSolarActivity flare with no recorded peak (#45)', () => {
       f107: null,
       probabilities: [],
       latestProton: null,
+      latestElectron: null,
       sScale: 0,
       sScaleText: 'No radiation storm',
       activeRegions: [],
@@ -1238,7 +1262,11 @@ describe('getSolarActivity replayed through the real service with missing upstre
   const realFetch = globalThis.fetch;
   const PROTON_PATH = '/json/goes/primary/integral-protons-plot-3-day.json';
   const XRAY_PATH = '/json/goes/primary/xrays-6-hour.json';
+  const ELECTRON_1D_PATH = '/json/goes/primary/integral-electrons-1-day.json';
+  const ELECTRON_3D_PATH = '/json/goes/primary/integral-electrons-3-day.json';
+  const ELECTRON_7D_PATH = '/json/goes/primary/integral-electrons-7-day.json';
   let bodies: Record<string, string>;
+  let fetchPaths: string[];
 
   beforeEach(async () => {
     vi.resetAllMocks();
@@ -1254,10 +1282,13 @@ describe('getSolarActivity replayed through the real service with missing upstre
       '/json/f107_cm_flux.json': '[]',
       '/json/solar_probabilities.json': '[]',
       [PROTON_PATH]: '[]',
+      [ELECTRON_1D_PATH]: '[]',
       '/json/solar_regions.json': '[]',
     };
+    fetchPaths = [];
     globalThis.fetch = vi.fn((input: unknown) => {
       const { pathname } = new URL(String(input));
+      fetchPaths.push(pathname);
       const body = bodies[pathname];
       return body === undefined
         ? Promise.reject(new Error(`Unstubbed SWPC path: ${pathname}`))
@@ -1357,6 +1388,102 @@ describe('getSolarActivity replayed through the real service with missing upstre
     expect(text).not.toContain('S-scale');
     expect(text).toContain('**2026-11-29T00:00:00.000Z:** C=unavailable | M=5% | X=1% | Proton=1%');
     expect(text).toContain('Flare probability, following day: C=unavailable M=5% X=1% Proton=1%');
+  });
+
+  it('fetches exactly 7 feeds on default call and 7 feeds with electron_hours=168, reusing the single electron fetch (#68)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-12-13T17:15:00Z'));
+
+      // Live 2026-12-13 capture slice: includes trailing NaN/negative fills, the real
+      // 25-minute gap (16:30 -> 16:55 on Dec 08), the Dec 09 peak, and latest Dec 13 reading.
+      bodies[ELECTRON_1D_PATH] = `[${[
+        '{"time_tag":"2026-12-13T17:05:00Z","satellite":19,"flux":1184.51220703125,"energy":">=2 MeV"}',
+        '{"time_tag":"2026-12-13T17:10:00Z","satellite":19,"flux":1212.0919189453125,"energy":">=2 MeV"}',
+        '{"time_tag":"2026-12-13T17:15:00Z","satellite":19,"flux":NaN,"energy":">=2 MeV"}',
+      ].join(',')}]`;
+
+      const defaultResult = await runToolContract(getSolarActivity, {});
+      expect(defaultResult.isError).toBeFalsy();
+      expect(fetchPaths).toHaveLength(7);
+      expect(fetchPaths.filter((p) => p.includes('integral-electrons'))).toEqual([
+        ELECTRON_1D_PATH,
+      ]);
+      const defaultStructured = defaultResult.structuredContent as Record<string, unknown>;
+      expect(defaultStructured.latestElectron).toEqual({
+        timeTag: '2026-12-13T17:10:00Z',
+        fluxPfu: 1212.1,
+        energy: '>=2 MeV',
+        satellite: 19,
+        alertThresholdPfu: 1000,
+      });
+      expect('electronWindow' in defaultStructured).toBe(false);
+      const defaultText = contentText(defaultResult);
+      expect(defaultText).toContain('### Electron Flux (≥2 MeV)');
+      expect(defaultText).toContain('1212.1 pfu (alert threshold 1000 pfu)');
+      expect(defaultText).not.toContain('Window Peak');
+
+      // Now call with electron_hours=168: must fetch ONLY 7-day (not 1-day), still 7 total requests.
+      fetchPaths = [];
+      delete bodies[ELECTRON_1D_PATH];
+      bodies[ELECTRON_7D_PATH] = `[${[
+        '{"time_tag":"2026-12-08T16:30:00Z","satellite":19,"flux":3254.369140625,"energy":">=2 MeV"}',
+        '{"time_tag":"2026-12-08T16:55:00Z","satellite":19,"flux":4,"energy":">=2 MeV"}',
+        '{"time_tag":"2026-12-09T15:10:00Z","satellite":19,"flux":4681.10302734375,"energy":">=2 MeV"}',
+        '{"time_tag":"2026-12-13T17:10:00Z","satellite":19,"flux":1212.0919189453125,"energy":">=2 MeV"}',
+        '{"time_tag":"2026-12-13T17:15:00Z","satellite":19,"flux":-100000,"energy":">=2 MeV"}',
+      ].join(',')}]`;
+
+      const weekResult = await runToolContract(getSolarActivity, { electron_hours: 168 });
+      expect(weekResult.isError).toBeFalsy();
+      expect(fetchPaths).toHaveLength(7);
+      expect(fetchPaths.filter((p) => p.includes('integral-electrons'))).toEqual([
+        ELECTRON_7D_PATH,
+      ]);
+      const weekStructured = weekResult.structuredContent as Record<string, unknown>;
+      expect(weekStructured.latestElectron).toEqual({
+        timeTag: '2026-12-13T17:10:00Z',
+        fluxPfu: 1212.1,
+        energy: '>=2 MeV',
+        satellite: 19,
+        alertThresholdPfu: 1000,
+      });
+      expect(weekStructured.electronWindow).toEqual({
+        maxPfu: 4681.1,
+        maxTime: '2026-12-09T15:10:00Z',
+        minutesAbove1000: 15,
+        firstAbove1000: '2026-12-08T16:30:00Z',
+        lastAbove1000: '2026-12-13T17:10:00Z',
+      });
+      const weekText = contentText(weekResult);
+      expect(weekText).toContain('**Window Peak:** 4681.1 pfu at 2026-12-09T15:10:00Z');
+      expect(weekText).toContain(
+        '**≥1000 pfu:** 15 min (2026-12-08T16:30:00Z to 2026-12-13T17:10:00Z)',
+      );
+
+      // And 48 h with include_regions=false: 6 total requests, hitting only 3-day.
+      fetchPaths = [];
+      delete bodies[ELECTRON_7D_PATH];
+      bodies[ELECTRON_3D_PATH] = JSON.stringify([
+        {
+          time_tag: '2026-12-12T17:20:00Z',
+          satellite: 19,
+          flux: 803.431640625,
+          energy: '>=2 MeV',
+        },
+      ]);
+      const midResult = await runToolContract(getSolarActivity, {
+        include_regions: false,
+        electron_hours: 48,
+      });
+      expect(midResult.isError).toBeFalsy();
+      expect(fetchPaths).toHaveLength(6);
+      expect(fetchPaths.filter((p) => p.includes('integral-electrons'))).toEqual([
+        ELECTRON_3D_PATH,
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -1726,5 +1853,268 @@ describe('getSolarActivity flare source regions (#60)', () => {
     const input = getSolarActivity.input.parse({ flare_hours: 168, include_source_region: true });
 
     await expect(getSolarActivity.handler(input, ctx)).rejects.toBe(cancelled);
+  });
+});
+
+describe('getSolarActivity electron flux (#68)', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-13T17:15:00Z'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('validates electron_hours as an optional integer in 1–168', () => {
+    expect(getSolarActivity.input.parse({}).electron_hours).toBeUndefined();
+    for (const valid of [1, 24, 25, 72, 73, 168]) {
+      expect(getSolarActivity.input.parse({ electron_hours: valid }).electron_hours).toBe(valid);
+    }
+    for (const invalid of [0, -1, 169, 1.5, '24', Number.NaN, null]) {
+      expect(() => getSolarActivity.input.parse({ electron_hours: invalid })).toThrow();
+    }
+  });
+
+  it.each([
+    { hours: undefined, expectedSpan: '1-day' },
+    { hours: 1, expectedSpan: '1-day' },
+    { hours: 24, expectedSpan: '1-day' },
+    { hours: 25, expectedSpan: '3-day' },
+    { hours: 72, expectedSpan: '3-day' },
+    { hours: 73, expectedSpan: '7-day' },
+    { hours: 168, expectedSpan: '7-day' },
+  ])(
+    'calls getElectronFlux once with span=$expectedSpan when electron_hours=$hours',
+    async ({ hours, expectedSpan }) => {
+      const getElectronFlux = vi
+        .fn()
+        .mockResolvedValue([makeElectronReading('2026-12-13T17:10:00Z', 1212.0919189453125)]);
+      useSvc({ getElectronFlux });
+
+      const result = await runToolContract(
+        getSolarActivity,
+        hours === undefined ? {} : { electron_hours: hours },
+      );
+
+      expect(result.isError).toBeFalsy();
+      expect(getElectronFlux).toHaveBeenCalledTimes(1);
+      expect(getElectronFlux.mock.calls[0]?.[1]).toBe(expectedSpan);
+      const structured = result.structuredContent as Record<string, unknown>;
+      expect(structured.latestElectron).toEqual({
+        timeTag: '2026-12-13T17:10:00Z',
+        fluxPfu: 1212.1,
+        energy: '>=2 MeV',
+        satellite: 19,
+        alertThresholdPfu: 1000,
+      });
+      if (hours === undefined) {
+        expect('electronWindow' in structured).toBe(false);
+      } else {
+        expect(structured.electronWindow).toBeDefined();
+      }
+    },
+  );
+
+  it('evaluates >=1000 threshold and peak on raw flux before 1-decimal rounding', async () => {
+    // 999.96 rounds to 1000.0 for display, yet is strictly below 1000 raw;
+    // 999.99 beats 999.96 on raw flux so its timestamp wins maxTime even though both round to 1000.
+    useSvc({
+      getElectronFlux: vi
+        .fn()
+        .mockResolvedValue([
+          makeElectronReading('2026-12-13T16:55:00Z', 999.96),
+          makeElectronReading('2026-12-13T17:00:00Z', 999.99),
+          makeElectronReading('2026-12-13T17:05:00Z', 323.14),
+        ]),
+    });
+
+    const result = await runToolContract(getSolarActivity, { electron_hours: 1 });
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as {
+      latestElectron: Record<string, unknown>;
+      electronWindow: Record<string, unknown>;
+    };
+    expect(structured.latestElectron).toEqual({
+      timeTag: '2026-12-13T17:05:00Z',
+      fluxPfu: 323.1,
+      energy: '>=2 MeV',
+      satellite: 19,
+      alertThresholdPfu: 1000,
+    });
+    expect(structured.electronWindow).toEqual({
+      maxPfu: 1000,
+      maxTime: '2026-12-13T17:00:00Z',
+      minutesAbove1000: 0,
+      firstAbove1000: null,
+      lastAbove1000: null,
+    });
+    const text = contentText(result);
+    expect(text).toContain('**Window Peak:** 1000 pfu at 2026-12-13T17:00:00Z');
+    expect(text).toContain('**≥1000 pfu:** 0 min (none ≥1000 pfu)');
+    expect(text).not.toMatch(/null|undefined|NaN/);
+  });
+
+  it('counts an exact 1000 pfu reading and does not bridge feed gaps', async () => {
+    // Three above-threshold readings split across a 25-minute gap -> 3 * 5 = 15 min, never 35 min.
+    useSvc({
+      getElectronFlux: vi
+        .fn()
+        .mockResolvedValue([
+          makeElectronReading('2026-12-13T16:25:00Z', 1000),
+          makeElectronReading('2026-12-13T16:30:00Z', 3254.369140625),
+          makeElectronReading('2026-12-13T16:55:00Z', 4),
+          makeElectronReading('2026-12-13T17:00:00Z', 4647.54),
+        ]),
+    });
+
+    const result = await runToolContract(getSolarActivity, { electron_hours: 2 });
+    expect(result.isError).toBeFalsy();
+    const structured = result.structuredContent as { electronWindow: Record<string, unknown> };
+    expect(structured.electronWindow).toEqual({
+      maxPfu: 4647.5,
+      maxTime: '2026-12-13T17:00:00Z',
+      minutesAbove1000: 15,
+      firstAbove1000: '2026-12-13T16:25:00Z',
+      lastAbove1000: '2026-12-13T17:00:00Z',
+    });
+    const text = contentText(result);
+    expect(text).toContain('**Window Peak:** 4647.5 pfu at 2026-12-13T17:00:00Z');
+    expect(text).toContain('**≥1000 pfu:** 15 min (2026-12-13T16:25:00Z to 2026-12-13T17:00:00Z)');
+  });
+
+  it('preserves a 0 pfu reading in a quiet window without treating 0 as missing', async () => {
+    useSvc({
+      getElectronFlux: vi.fn().mockResolvedValue([makeElectronReading('2026-12-13T17:10:00Z', 0)]),
+    });
+
+    const result = await runToolContract(getSolarActivity, { electron_hours: 1 });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      latestElectron: {
+        timeTag: '2026-12-13T17:10:00Z',
+        fluxPfu: 0,
+        energy: '>=2 MeV',
+        satellite: 19,
+        alertThresholdPfu: 1000,
+      },
+      electronWindow: {
+        maxPfu: 0,
+        maxTime: '2026-12-13T17:10:00Z',
+        minutesAbove1000: 0,
+        firstAbove1000: null,
+        lastAbove1000: null,
+      },
+    });
+    const text = contentText(result);
+    expect(text).toContain('**Flux:** 0 pfu (alert threshold 1000 pfu)');
+    expect(text).toContain('**Window Peak:** 0 pfu at 2026-12-13T17:10:00Z');
+    expect(text).not.toMatch(/null|undefined|NaN/);
+  });
+
+  it('returns null latestElectron and empty electronWindow when feed has no valid readings', async () => {
+    useSvc({ getElectronFlux: vi.fn().mockResolvedValue([]) });
+
+    const result = await runToolContract(getSolarActivity, { electron_hours: 24 });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      latestElectron: null,
+      electronWindow: {
+        maxPfu: null,
+        maxTime: null,
+        minutesAbove1000: 0,
+        firstAbove1000: null,
+        lastAbove1000: null,
+      },
+    });
+    const text = contentText(result);
+    expect(text).toContain('### Electron Flux (≥2 MeV)');
+    expect(text).toContain('Unavailable (no ≥2 MeV electron reading)');
+    expect(text).toContain(
+      '**Window Peak:** none (no readings in window) | **≥1000 pfu:** 0 min (none ≥1000 pfu)',
+    );
+    expect(text).not.toMatch(/null|undefined|NaN/);
+  });
+
+  it('keeps latestElectron while returning an empty electronWindow when all readings predate the cutoff', async () => {
+    // Now is 17:15Z, electron_hours=1 -> cutoff is 16:15Z; reading is 16:14:59.999Z.
+    useSvc({
+      getElectronFlux: vi
+        .fn()
+        .mockResolvedValue([makeElectronReading('2026-12-13T16:14:59.999Z', 2500)]),
+    });
+
+    const result = await runToolContract(getSolarActivity, { electron_hours: 1 });
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      latestElectron: {
+        timeTag: '2026-12-13T16:14:59.999Z',
+        fluxPfu: 2500,
+        alertThresholdPfu: 1000,
+      },
+      electronWindow: {
+        maxPfu: null,
+        maxTime: null,
+        minutesAbove1000: 0,
+        firstAbove1000: null,
+        lastAbove1000: null,
+      },
+    });
+    const text = contentText(result);
+    expect(text).toContain('**Flux:** 2500 pfu (alert threshold 1000 pfu)');
+    expect(text).toContain('**Window Peak:** none (no readings in window)');
+    expect(text).not.toMatch(/null|undefined|NaN/);
+  });
+
+  it('slices electronWindow inclusively by epoch millis across DST transitions', async () => {
+    // 2026-03-08T10:30:00Z is 30 min after spring-forward in America/Los_Angeles.
+    // 1-hour cutoff is exactly 09:30:00Z.
+    vi.setSystemTime(new Date('2026-03-08T10:30:00Z'));
+    useSvc({
+      getElectronFlux: vi
+        .fn()
+        .mockResolvedValue([
+          makeElectronReading('2026-03-08T09:29:59Z', 9000),
+          makeElectronReading('2026-03-08T09:30:00Z', 1500),
+          makeElectronReading('2026-03-08T10:00:00Z', 800),
+        ]),
+    });
+
+    const springResult = await runToolContract(getSolarActivity, { electron_hours: 1 });
+    expect(springResult.isError).toBeFalsy();
+    expect(springResult.structuredContent).toMatchObject({
+      electronWindow: {
+        maxPfu: 1500,
+        maxTime: '2026-03-08T09:30:00Z',
+        minutesAbove1000: 5,
+        firstAbove1000: '2026-03-08T09:30:00Z',
+        lastAbove1000: '2026-03-08T09:30:00Z',
+      },
+    });
+
+    // 2026-11-01T09:30:00Z is 30 min after fall-back in America/Los_Angeles.
+    // 1-hour cutoff is 08:30:00Z (not 07:30:00Z).
+    vi.setSystemTime(new Date('2026-11-01T09:30:00Z'));
+    useSvc({
+      getElectronFlux: vi
+        .fn()
+        .mockResolvedValue([
+          makeElectronReading('2026-11-01T08:00:00Z', 5000),
+          makeElectronReading('2026-11-01T08:30:00Z', 600),
+        ]),
+    });
+
+    const fallResult = await runToolContract(getSolarActivity, { electron_hours: 1 });
+    expect(fallResult.isError).toBeFalsy();
+    expect(fallResult.structuredContent).toMatchObject({
+      electronWindow: {
+        maxPfu: 600,
+        maxTime: '2026-11-01T08:30:00Z',
+        minutesAbove1000: 0,
+        firstAbove1000: null,
+        lastAbove1000: null,
+      },
+    });
   });
 });

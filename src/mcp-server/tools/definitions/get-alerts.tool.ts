@@ -140,9 +140,14 @@ function resolveSuperseded(all: readonly SpaceWeatherAlert[]): Set<number> {
  * Resolve explicit serial links across the feed: an Alert continuation or a Warning
  * extension replaces the predecessor it names. Each link names its direct predecessor, so
  * a chain of links leaves only its newest record. A link resolves within its own product
- * type and message code. The two earliest issue times per serial distinguish a unique
- * earlier record from an ambiguous pair regardless of feed order. A newer record retaining
- * the serial does not make an earlier link ambiguous.
+ * type and message code against strictly earlier candidates, regardless of feed order, so
+ * a later reuse of the same serial never blocks an earlier link.
+ *
+ * When a Warning extension's named serial was issued more than once before the extension,
+ * a unique non-null `validFrom` match disambiguates it (every SWPC `EXTENDED WARNING`
+ * restates its predecessor's `Valid From:`). Zero matches, tied matches, or a null
+ * `validFrom` leave all candidates unlinked. Alert continuations never apply this
+ * tie-break: original Alerts carry `Threshold Reached:` rather than `Begin Time:`.
  */
 function resolveContinued(all: readonly SpaceWeatherAlert[]): Set<number> {
   const records = all.flatMap((alert, index) => {
@@ -152,25 +157,33 @@ function resolveContinued(all: readonly SpaceWeatherAlert[]): Set<number> {
     const issuedMs = Date.parse(alert.issueDatetime);
     return Number.isFinite(issuedMs) ? [{ alert, index, issuedMs }] : [];
   });
-  const bySerial = new Map<string, { index: number; firstMs: number; secondMs: number }>();
+  const bySerial = new Map<
+    string,
+    { index: number; issuedMs: number; validFrom: string | null }[]
+  >();
   for (const { alert, index, issuedMs } of records) {
     if (alert.serialNumber === null) continue;
     const key = JSON.stringify([alert.productType, alert.messageCode, alert.serialNumber]);
-    const existing = bySerial.get(key);
-    if (!existing || issuedMs < existing.firstMs) {
-      bySerial.set(key, { index, firstMs: issuedMs, secondMs: existing?.firstMs ?? Infinity });
-    } else if (issuedMs < existing.secondMs) {
-      existing.secondMs = issuedMs;
-    }
+    const bucket = bySerial.get(key);
+    const candidate = { index, issuedMs, validFrom: alert.validFrom };
+    if (bucket) bucket.push(candidate);
+    else bySerial.set(key, [candidate]);
   }
   const continued = new Set<number>();
   for (const { alert, issuedMs } of records) {
     if (alert.continuesSerialNumber === null) continue;
-    const target = bySerial.get(
+    const bucket = bySerial.get(
       JSON.stringify([alert.productType, alert.messageCode, alert.continuesSerialNumber]),
     );
-    if (target && target.firstMs < issuedMs && target.secondMs >= issuedMs) {
-      continued.add(target.index);
+    if (!bucket) continue;
+    const earlier = bucket.filter((candidate) => candidate.issuedMs < issuedMs);
+    if (earlier.length === 1) {
+      const [unique] = earlier;
+      if (unique) continued.add(unique.index);
+    } else if (earlier.length > 1 && alert.productType === 'Warning' && alert.validFrom !== null) {
+      const matched = earlier.filter((candidate) => candidate.validFrom === alert.validFrom);
+      const [unique] = matched;
+      if (matched.length === 1 && unique) continued.add(unique.index);
     }
   }
   return continued;
@@ -251,7 +264,7 @@ const AlertSchema = z
       .string()
       .nullable()
       .describe(
-        'ISO 8601 UTC validity end; for a Watch, the end of its last listed storm day. Null when nothing states or implies an end.',
+        'ISO 8601 UTC validity end; end of the last storm day for a Watch, or synoptic period end for a K-index Alert. Null when none.',
       ),
     message: z.string().describe('Full plain-text message.'),
   })

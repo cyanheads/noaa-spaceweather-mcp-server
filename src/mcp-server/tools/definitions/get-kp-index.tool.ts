@@ -6,11 +6,19 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { kpHeadline, timeTagList } from '@/services/space-weather/kp-headline.js';
+import {
+  formatEstimatedKpLine,
+  kpEstimated1mFields,
+  kpHeadline,
+  timeTagList,
+} from '@/services/space-weather/kp-headline.js';
 import {
   getSpaceWeatherService,
   kpToGScale,
 } from '@/services/space-weather/space-weather-service.js';
+import type { FeedFailureReason, KpObservation } from '@/services/space-weather/types.js';
+
+const THREE_HOURS_MS = 3 * 3_600_000;
 
 const KpObsSchema = z
   .object({
@@ -19,6 +27,9 @@ const KpObsSchema = z
     gScale: z.number().describe('G level (0–5) for this Kp; G1 starts at 4.67, G5 at 9.'),
     gLabel: z.string().describe('G label, e.g. "G3".'),
     auroraLatitude: z.string().describe('Aurora guidance for this Kp, in geomagnetic latitude.'),
+    source: z
+      .enum(['noaa-planetary-k-index', 'daily-geomagnetic-indices'])
+      .describe('Feed source for this bin.'),
   })
   .describe('One observed 3-hour Kp interval.');
 
@@ -36,19 +47,66 @@ const KpForecastSchema = z
   })
   .describe('One Kp forecast interval.');
 
+const KpOutlookDaySchema = z
+  .object({
+    date: z.string().describe('UTC date, e.g. "2026-12-07".'),
+    largestKp: z.number().describe('Predicted daily largest whole-number Kp (0–9).'),
+    gScale: z.number().describe('G level (0–5) for largestKp.'),
+    apIndex: z.number().describe('Predicted planetary A index.'),
+    f107Sfu: z.number().describe('Predicted 10.7 cm radio flux (sfu).'),
+  })
+  .describe('One day of the 27-day outlook.');
+
+const KpOutlookSchema = z
+  .object({
+    issued: z
+      .string()
+      .nullable()
+      .describe('ISO 8601 UTC issue time from ":Issued:"; null when absent.'),
+    days: z.array(KpOutlookDaySchema).describe('Daily outlook rows, in product order.'),
+  })
+  .describe('Weekly 27-day daily outlook.');
+
+/** Notice text for a failed daily geomagnetic indices feed, naming the uncovered UTC range. */
+function dailyIndicesNotice(
+  reason: FeedFailureReason,
+  cutoffMs: number,
+  earliestJsonTimeTag: string | undefined,
+  nowMs: number,
+): string {
+  const startDate = new Date(cutoffMs).toISOString().slice(0, 10);
+  const endDate =
+    earliestJsonTimeTag && Date.parse(earliestJsonTimeTag) > cutoffMs
+      ? earliestJsonTimeTag.slice(0, 10)
+      : earliestJsonTimeTag
+        ? null
+        : new Date(nowMs).toISOString().slice(0, 10);
+  const range = endDate ? `${startDate} to ${endDate} UTC` : `from ${startDate} UTC`;
+  if (reason === 'feed_moved') {
+    return `Extended Kp history (${range}) is unavailable: SWPC's daily geomagnetic indices feed no longer answers at its path or in its documented shape; showing the ~7-day JSON feed only. Retrying will not help.`;
+  }
+  return `Extended Kp history (${range}) is unavailable: SWPC's daily geomagnetic indices feed failed or timed out; showing the ~7-day JSON feed only. Retry in 30–60 seconds.`;
+}
+
 export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
   title: 'Get Kp Index',
-  description: `Planetary K-index (0–9 geomagnetic activity scale) — recent observed 3-hour values with their NOAA G-scale equivalents and aurora-latitude guidance, plus the 3-day Kp forecast series. Kp is the primary driver of aurora visibility and geomagnetic storm severity. SWPC reports Kp in thirds and starts each G level at that level’s "minus" value: Kp 4.67 (5−) is G1, Kp 6.67 (7−) is G3 (aurora to ~50° geomagnetic), Kp 8.67 (9−) is still G4, and only Kp 9 is G5 extreme. Use noaa_spaceweather_get_conditions for a combined snapshot including storm scales; use this tool when you need the Kp time series or forecast detail.`,
+  description: `Planetary K-index (0–9 geomagnetic activity scale) — observed 3-hour values (up to 30 days) with NOAA G-scale equivalents and aurora-latitude guidance, provisional 1-minute estimated Kp, the 3-day Kp forecast series, and an optional weekly 27-day daily outlook. Kp is the primary driver of aurora visibility and geomagnetic storm severity. SWPC reports Kp in thirds and starts each G level at that level’s "minus" value: Kp 4.67 (5−) is G1, Kp 6.67 (7−) is G3 (aurora to ~50° geomagnetic), Kp 8.67 (9−) is still G4, and only Kp 9 is G5 extreme. Use noaa_spaceweather_get_conditions for a combined snapshot including storm scales; use this tool when you need the Kp time series, forecast detail, or 27-day outlook.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     window_days: z
       .number()
       .int()
       .min(1)
-      .max(7)
+      .max(30)
       .default(1)
       .describe(
-        'Number of past days of observed Kp to return (1–7, default 1). Larger windows show trend context.',
+        'Number of past days of observed Kp to return (1–30, default 1). Windows >7 days also read SWPC daily geomagnetic indices.',
+      ),
+    include_outlook: z
+      .boolean()
+      .default(false)
+      .describe(
+        'Include SWPC weekly 27-day daily Kp/Ap/F10.7 outlook (default false). Costs one extra request.',
       ),
   }),
   output: z.object({
@@ -66,6 +124,20 @@ export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
       .string()
       .nullable()
       .describe('Start (ISO 8601 UTC) of the 3-hour bin currentKp is from.'),
+    estimatedKp: z
+      .number()
+      .nullable()
+      .describe(
+        'Provisional 1-min Kp (0–9); official is 3-hour currentKp, distinct from forecast "estimated" 3-hour projection; null when unavailable.',
+      ),
+    estimatedKpTimeTag: z
+      .string()
+      .nullable()
+      .describe('ISO 8601 UTC time of estimatedKp; null with estimatedKp.'),
+    estimatedGScale: z
+      .number()
+      .nullable()
+      .describe('G level (0–5) for estimatedKp; null with estimatedKp.'),
     kpUnavailableBins: z
       .array(z.string())
       .describe('Observed time tags in the window with no Kp value, oldest first.'),
@@ -73,13 +145,27 @@ export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
       .array(z.string())
       .describe('Forecast time tags with no Kp value, oldest first.'),
     observedCount: z.number().describe('Entries in observed.'),
+    outlook: KpOutlookSchema.nullable().describe(
+      'Weekly 27-day daily outlook; null unless include_outlook is true.',
+    ),
   }),
+
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe('Set when provisional 1-min Kp or >7-day daily Kp history is unavailable.'),
+  },
+
+  enrichmentTrailer: {
+    notice: { render: (value: string) => `> ${escapeMarkdownInline(value)}` },
+  },
 
   errors: [
     {
       reason: 'feed_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed returns a 5xx other than 501 or a 429, times out, or answers with a body that is not parseable JSON. Retried for up to 45 seconds in total before failing.',
+      when: 'SWPC feed returns a 5xx other than 501 or a 429, times out, or answers with an HTML error page or unparseable JSON. Retried for up to 45 seconds in total before failing.',
       retryable: true,
       thrownBy: 'service',
       recovery: 'Retry in 30–60 seconds; SWPC feeds occasionally lag during high-activity events.',
@@ -87,7 +173,7 @@ export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
     {
       reason: 'feed_moved',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403), a 501, or a redirect the client cannot follow. Fails in one attempt.',
+      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403), a 501, or a redirect the client cannot follow; or the 27-day outlook product has no valid forecast rows. Fails in one attempt.',
       retryable: false,
       thrownBy: 'service',
       recovery:
@@ -96,17 +182,64 @@ export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
   ],
 
   async handler(input, ctx) {
-    ctx.log.info('Fetching Kp index', { window_days: input.window_days });
+    ctx.log.info('Fetching Kp index', {
+      window_days: input.window_days,
+      include_outlook: input.include_outlook,
+    });
     const svc = getSpaceWeatherService();
-    const [allObs, forecast] = await Promise.all([svc.getKpObserved(ctx), svc.getKpForecast(ctx)]);
+    const [jsonObs, forecast, estimated1m, dailyIndices, outlook] = await Promise.all([
+      svc.getKpObserved(ctx),
+      svc.getKpForecast(ctx),
+      svc.getKpEstimated1m(ctx),
+      input.window_days > 7 ? svc.getKpDailyIndices(ctx) : null,
+      input.include_outlook ? svc.getKpOutlook(ctx) : null,
+    ]);
 
+    const nowMs = Date.now();
     // Slice to the requested window, measured as elapsed time: local-calendar
     // days (setDate) run 23 or 25 hours across a DST transition in the server's
     // zone. Compare epochs, not raw ISO strings: Kp timeTags carry no fractional
     // seconds while toISOString() always emits .mmm, so lexicographic >=
     // disagrees with true chronology at the window boundary (#6).
-    const cutoffMs = Date.now() - input.window_days * 86_400_000;
-    const inWindow = allObs.filter((r) => new Date(r.timeTag).getTime() >= cutoffMs);
+    const cutoffMs = nowMs - input.window_days * 86_400_000;
+
+    let earliestJsonTimeTag: string | undefined;
+    for (const bin of jsonObs) {
+      if (earliestJsonTimeTag === undefined || bin.timeTag < earliestJsonTimeTag) {
+        earliestJsonTimeTag = bin.timeTag;
+      }
+    }
+
+    const notices: string[] = [];
+    const { fields: estimatedFields, notice: estimatedNotice } = kpEstimated1mFields(estimated1m);
+    if (estimatedNotice) notices.push(estimatedNotice);
+
+    let allObs: KpObservation[] = jsonObs;
+    if (dailyIndices) {
+      if (dailyIndices.status === 'available') {
+        if (earliestJsonTimeTag !== undefined) {
+          // Keep JSON authoritative for every bin it covers; prepend strictly older
+          // daily bins so today's trailing -1.00 placeholders never enter the series.
+          const olderDaily = dailyIndices.observations.filter(
+            (bin) => bin.timeTag < earliestJsonTimeTag,
+          );
+          allObs = [...olderDaily, ...jsonObs];
+        } else {
+          // When JSON is empty, skip daily -1.00 placeholders whose 3-hour interval
+          // has not finished yet so future/in-progress bins never enter kpUnavailableBins.
+          allObs = dailyIndices.observations.filter(
+            (bin) => bin.kp !== null || Date.parse(bin.timeTag) + THREE_HOURS_MS <= nowMs,
+          );
+        }
+      } else {
+        notices.push(dailyIndicesNotice(dailyIndices.reason, cutoffMs, earliestJsonTimeTag, nowMs));
+      }
+    }
+
+    // One call — the notice field is last-wins, so a second would clobber the first.
+    if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
+
+    const inWindow = allObs.filter((r) => Date.parse(r.timeTag) >= cutoffMs);
     const { headline, measured } = kpHeadline(inWindow);
 
     // Filter forecast to forward-looking entries only — the SWPC feed embeds historical
@@ -122,6 +255,7 @@ export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
         gScale: r.gScale,
         gLabel: `G${r.gScale}`,
         auroraLatitude: r.auroraLatitude,
+        source: r.source,
       })),
       forecast: forwardForecast.flatMap((r) => {
         if (r.kp === null) return [];
@@ -138,8 +272,10 @@ export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
         ];
       }),
       ...headline,
+      ...estimatedFields,
       forecastUnavailableBins: forwardForecast.filter((r) => r.kp === null).map((r) => r.timeTag),
       observedCount: measured.length,
+      outlook,
     };
   },
 
@@ -156,6 +292,7 @@ export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
           : `, 3-hour bin from ${escapeMarkdownInline(result.currentKpTimeTag)}`,
       ].join(''),
     );
+    lines.push(formatEstimatedKpLine(result));
     if (result.auroraLatitude !== null) lines.push(`**Aurora:** ${result.auroraLatitude}`);
     lines.push(`**Observed readings:** ${result.observedCount}`);
     if (result.kpUnavailableBins.length > 0) {
@@ -166,7 +303,7 @@ export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
       lines.push('### Recent Observed Values');
       for (const r of result.observed) {
         lines.push(
-          `- ${escapeMarkdownInline(r.timeTag)}: Kp ${r.kp} | G-scale ${r.gScale} (${r.gLabel}) — ${r.auroraLatitude}`,
+          `- ${escapeMarkdownInline(r.timeTag)}: Kp ${r.kp} | G-scale ${r.gScale} (${r.gLabel}) — ${r.auroraLatitude} [${escapeMarkdownInline(r.source)}]`,
         );
       }
     }
@@ -185,6 +322,20 @@ export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
       lines.push(
         `**Forecast bins without a value:** ${timeTagList(result.forecastUnavailableBins)}`,
       );
+    }
+    if (result.outlook !== null) {
+      lines.push('');
+      lines.push('### 27-Day Outlook');
+      lines.push(
+        result.outlook.issued === null
+          ? '_Issue time not stated in the product._'
+          : `_Issued ${escapeMarkdownInline(result.outlook.issued)}_`,
+      );
+      for (const d of result.outlook.days) {
+        lines.push(
+          `- ${escapeMarkdownInline(d.date)}: Largest Kp ${d.largestKp} (G${d.gScale}) | Ap ${d.apIndex} | F10.7 ${d.f107Sfu} sfu`,
+        );
+      }
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

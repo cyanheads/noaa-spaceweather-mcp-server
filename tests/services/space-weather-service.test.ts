@@ -24,7 +24,7 @@ vi.mock('@cyanheads/mcp-ts-core/utils', () => ({
 }));
 
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
-import { fetchWithTimeout } from '@cyanheads/mcp-ts-core/utils';
+import { fetchWithTimeout, withRetry } from '@cyanheads/mcp-ts-core/utils';
 import { kpToGScale, SpaceWeatherService } from '@/services/space-weather/space-weather-service.js';
 import type { XrayFlare } from '@/services/space-weather/types.js';
 import { SWPC_DISCUSSION } from '../fixtures/swpc-discussion.js';
@@ -40,6 +40,7 @@ import {
 } from '../fixtures/swpc-xray-flares.js';
 
 const mockFetch = vi.mocked(fetchWithTimeout);
+const mockWithRetry = vi.mocked(withRetry);
 
 function makeService(version = '0.0.0-test'): SpaceWeatherService {
   // Only mcpServerVersion is read (to build the SWPC User-Agent); the rest of
@@ -62,6 +63,14 @@ function makeRawResponse(body: string): Response {
   return {
     text: () => Promise.resolve(body),
   } as unknown as Response;
+}
+
+type LoggedCall = { level: string; msg: string; data?: unknown };
+
+function warningsOf(ctx: unknown): LoggedCall[] {
+  return (ctx as { log: { calls: LoggedCall[] } }).log.calls.filter(
+    (call) => call.level === 'warning',
+  );
 }
 
 describe('SpaceWeatherService.getAlerts', () => {
@@ -776,6 +785,236 @@ describe('SpaceWeatherService.getAlerts', () => {
 
     expect(alerts[0]!.issueDatetime).toBe('2026-06-06T22:11:17Z');
   });
+
+  it('derives validTo for live K-index Alerts from Threshold Reached date and Synoptic Period (#65)', async () => {
+    // Verbatim live SWPC /products/alerts.json records captured 2026-12-13.
+    const rawAlerts = [
+      {
+        product_id: 'K04A',
+        issue_datetime: '2026-12-12 05:23:33.830',
+        message:
+          'Space Weather Message Code: ALTK04\r\nSerial Number: 2700\r\nIssue Time: 2026 Dec 12 0523 UTC\r\n\r\nALERT: Geomagnetic K-index of 4 \nThreshold Reached: 2026 Dec 12 0523 UTC\nSynoptic Period: 0300-0600\nActive Warning: YES\nComment: \r\n',
+      },
+      {
+        // Issued 3m58s after its synoptic period ended — validTo still derives and precedes issueDatetime.
+        product_id: 'K05A',
+        issue_datetime: '2026-11-28 21:03:58.637',
+        message:
+          'Space Weather Message Code: ALTK05\r\nSerial Number: 2064\r\nIssue Time: 2026 Nov 28 2103 UTC\r\n\r\nALERT: Geomagnetic K-index of 5 \nThreshold Reached: 2026 Nov 28 2059 UTC\nSynoptic Period: 1800-2100\nActive Warning: YES\nNoaa Scale: G1 - Minor\nComment: \r\n',
+      },
+      {
+        product_id: 'K04A',
+        issue_datetime: '2026-11-28 01:17:48.273',
+        message:
+          'Space Weather Message Code: ALTK04\r\nSerial Number: 2699\r\nIssue Time: 2026 Nov 28 0117 UTC\r\n\r\nALERT: Geomagnetic K-index of 4 \nThreshold Reached: 2026 Nov 28 0105 UTC\nSynoptic Period: 0000-0300\nActive Warning: YES\nComment: \r\n',
+      },
+      {
+        // Electron flux Alert carries Threshold Reached only — no Synoptic Period, so validTo stays null.
+        product_id: 'EF3A',
+        issue_datetime: '2026-12-06 07:33:34.397',
+        message:
+          'Space Weather Message Code: ALTEF3\r\nSerial Number: 3784\r\nIssue Time: 2026 Dec 06 0733 UTC\r\n\r\nALERT: Electron 2MeV Integral Flux exceeded 1,000pfu \nThreshold Reached: 2026 Dec 06 0705 UTC\nStation: GOES-19\nComment: ',
+      },
+      {
+        product_id: 'TIIA',
+        issue_datetime: '2026-12-12 00:47:01.560',
+        message:
+          'Space Weather Message Code: ALTTP2\r\nSerial Number: 1536\r\nIssue Time: 2026 Dec 12 0047 UTC\r\n\r\nALERT: Type II Radio Emission \nBegin Time: 2026 Dec 12 0035 UTC\nEstimate Velocity: 1161 km/s\n',
+      },
+      {
+        product_id: 'TIVA',
+        issue_datetime: '2026-12-12 02:25:36.583',
+        message:
+          'Space Weather Message Code: ALTTP4\r\nSerial Number: 721\r\nIssue Time: 2026 Dec 12 0225 UTC\r\n\r\nALERT: Type IV Radio Emission \nBegin Time: 2026 Dec 12 0100 UTC\nComment: ',
+      },
+    ];
+    mockFetch.mockResolvedValue(makeResponse(rawAlerts));
+
+    const alerts = await makeService().getAlerts(createMockContext() as never);
+
+    expect(
+      alerts.map((a) => ({ code: a.messageCode, validFrom: a.validFrom, validTo: a.validTo })),
+    ).toEqual([
+      { code: 'ALTK04', validFrom: null, validTo: '2026-12-12T06:00:00Z' },
+      { code: 'ALTK05', validFrom: null, validTo: '2026-11-28T21:00:00Z' },
+      { code: 'ALTK04', validFrom: null, validTo: '2026-11-28T03:00:00Z' },
+      { code: 'ALTEF3', validFrom: null, validTo: null },
+      { code: 'ALTTP2', validFrom: '2026-12-12T00:35:00Z', validTo: null },
+      { code: 'ALTTP4', validFrom: '2026-12-12T01:00:00Z', validTo: null },
+    ]);
+  });
+
+  const SYNOPTIC_PERIOD_CASES: {
+    name: string;
+    issueDatetime: string;
+    body: string;
+    validTo: string | null;
+  }[] = [
+    {
+      name: '2100-2400 rolls to 00:00:00Z next UTC day using Threshold Reached date, not issueDatetime',
+      issueDatetime: '2026-11-29 00:03:12.000',
+      body: 'ALERT: Geomagnetic K-index of 5\nThreshold Reached: 2026 Nov 28 2359 UTC\nSynoptic Period: 2100-2400\n',
+      validTo: '2026-11-29T00:00:00Z',
+    },
+    {
+      name: 'accepts historical trailing UTC suffix and trailing spaces on Synoptic Period',
+      issueDatetime: '2026-11-28 22:15:00.000',
+      body: 'ALERT: Geomagnetic K-index of 5\nThreshold Reached: 2026 Nov 28 2210 UTC  \nSynoptic Period: 2100-2400 UTC  \n',
+      validTo: '2026-11-29T00:00:00Z',
+    },
+    {
+      name: 'rolls month boundary on 2100-2400',
+      issueDatetime: '2026-04-30 22:15:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Apr 30 2210 UTC\nSynoptic Period: 2100-2400\n',
+      validTo: '2026-05-01T00:00:00Z',
+    },
+    {
+      name: 'rolls year boundary Dec 31 -> Jan 1 on 2100-2400 UTC',
+      issueDatetime: '2027-01-01 00:02:00.000',
+      body: 'ALERT: Geomagnetic K-index of 5\nThreshold Reached: 2026 Dec 31 2358 UTC\nSynoptic Period: 2100-2400 UTC\n',
+      validTo: '2027-01-01T00:00:00Z',
+    },
+    {
+      name: 'rolls non-leap Feb 28 -> Mar 1 on 2100-2400',
+      issueDatetime: '2026-02-28 22:15:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Feb 28 2210 UTC\nSynoptic Period: 2100-2400\n',
+      validTo: '2026-03-01T00:00:00Z',
+    },
+    {
+      name: 'rolls leap-year Feb 28 -> Feb 29 on 2100-2400',
+      issueDatetime: '2028-02-28 22:15:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2028 Feb 28 2210 UTC\nSynoptic Period: 2100-2400\n',
+      validTo: '2028-02-29T00:00:00Z',
+    },
+    {
+      name: 'rolls leap-year Feb 29 -> Mar 1 on 2100-2400',
+      issueDatetime: '2028-02-29 22:15:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2028 Feb 29 2210 UTC\nSynoptic Period: 2100-2400\n',
+      validTo: '2028-03-01T00:00:00Z',
+    },
+    {
+      name: 'handles single-digit day in Threshold Reached',
+      issueDatetime: '2026-07-05 04:15:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Jul 5 0412 UTC\nSynoptic Period: 0300-0600\n',
+      validTo: '2026-07-05T06:00:00Z',
+    },
+    {
+      name: 'explicit validity label still wins over synoptic period derivation',
+      issueDatetime: '2026-12-12 05:23:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Dec 12 0523 UTC\nSynoptic Period: 0300-0600\nEnd Time: 2026 Dec 12 1200 UTC\n',
+      validTo: '2026-12-12T12:00:00Z',
+    },
+    {
+      name: 'cancelled Alert keeps validTo null even when both lines are present',
+      issueDatetime: '2026-12-12 05:25:00.000',
+      body: 'CANCEL ALERT: Geomagnetic K-index of 4\nCancel Serial Number: 2700\nThreshold Reached: 2026 Dec 12 0523 UTC\nSynoptic Period: 0300-0600\n',
+      validTo: null,
+    },
+    {
+      name: 'missing Threshold Reached yields null',
+      issueDatetime: '2026-12-12 05:23:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nSynoptic Period: 0300-0600\n',
+      validTo: null,
+    },
+    {
+      name: 'missing Synoptic Period yields null',
+      issueDatetime: '2026-12-12 05:23:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Dec 12 0523 UTC\n',
+      validTo: null,
+    },
+    {
+      name: 'rejects invalid non-leap Feb 29 date',
+      issueDatetime: '2026-03-01 01:05:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Feb 29 0105 UTC\nSynoptic Period: 0000-0300\n',
+      validTo: null,
+    },
+    {
+      name: 'rejects invalid calendar date Apr 31',
+      issueDatetime: '2026-05-01 01:05:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Apr 31 0105 UTC\nSynoptic Period: 0000-0300\n',
+      validTo: null,
+    },
+    {
+      name: 'rejects unknown month abbreviation',
+      issueDatetime: '2026-12-12 01:05:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Foo 12 0105 UTC\nSynoptic Period: 0000-0300\n',
+      validTo: null,
+    },
+    {
+      name: 'rejects out-of-range Threshold Reached clock time',
+      issueDatetime: '2026-12-12 01:05:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Dec 12 2460 UTC\nSynoptic Period: 0000-0300\n',
+      validTo: null,
+    },
+    {
+      name: 'rejects start hour >= 24',
+      issueDatetime: '2026-12-12 01:05:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Dec 12 0105 UTC\nSynoptic Period: 2400-2700\n',
+      validTo: null,
+    },
+    {
+      name: 'rejects end past 24:00 (2401)',
+      issueDatetime: '2026-12-12 22:05:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Dec 12 2205 UTC\nSynoptic Period: 2100-2401\n',
+      validTo: null,
+    },
+    {
+      name: 'rejects invalid minute >= 60',
+      issueDatetime: '2026-12-12 04:05:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Dec 12 0405 UTC\nSynoptic Period: 0360-0600\n',
+      validTo: null,
+    },
+    {
+      name: 'rejects non-increasing period (equal start and end)',
+      issueDatetime: '2026-12-12 06:05:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Dec 12 0605 UTC\nSynoptic Period: 0600-0600\n',
+      validTo: null,
+    },
+    {
+      name: 'rejects decreasing period (2100-0000)',
+      issueDatetime: '2026-12-12 22:05:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Dec 12 2205 UTC\nSynoptic Period: 2100-0000\n',
+      validTo: null,
+    },
+    {
+      name: 'rejects non-UTC timezone suffix on Synoptic Period',
+      issueDatetime: '2026-12-12 04:05:00.000',
+      body: 'ALERT: Geomagnetic K-index of 4\nThreshold Reached: 2026 Dec 12 0405 UTC\nSynoptic Period: 0300-0600 EST\n',
+      validTo: null,
+    },
+  ];
+
+  it.each(SYNOPTIC_PERIOD_CASES)('synoptic period: $name (#65)', async (c) => {
+    mockFetch.mockResolvedValue(
+      makeResponse([
+        {
+          product_id: 'K04A',
+          issue_datetime: c.issueDatetime,
+          message: `Space Weather Message Code: ALTK04\r\nSerial Number: 2700\r\n\r\n${c.body}`,
+        },
+      ]),
+    );
+
+    const alerts = await makeService().getAlerts(createMockContext() as never);
+    expect(alerts[0]!.validTo).toBe(c.validTo);
+  });
+
+  it('does not derive synoptic period validTo on non-Alert products (#65)', async () => {
+    mockFetch.mockResolvedValue(
+      makeResponse([
+        {
+          product_id: 'SUMS',
+          issue_datetime: '2026-12-12 05:23:00.000',
+          message:
+            'Space Weather Message Code: SUMK04\r\nSerial Number: 100\r\n\r\nSUMMARY: Geomagnetic K-index of 4\nThreshold Reached: 2026 Dec 12 0523 UTC\nSynoptic Period: 0300-0600\n',
+        },
+      ]),
+    );
+
+    const alerts = await makeService().getAlerts(createMockContext() as never);
+    expect(alerts[0]!.productType).toBe('Summary');
+    expect(alerts[0]!.validTo).toBeNull();
+  });
 });
 
 describe('SpaceWeatherService.getSolarWindPlasma (RTSW)', () => {
@@ -1442,6 +1681,180 @@ describe('SpaceWeatherService.getProtonFlux', () => {
   });
 });
 
+describe('SpaceWeatherService.getElectronFlux (#68)', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  /** One raw feed record as JSON text, so bare NaN/Infinity tokens survive to fetchFeed's repair. */
+  const record = (timeTag: string, flux: string, energy = '>=2 MeV', satellite = 19) =>
+    `{"time_tag":"${timeTag}","satellite":${satellite},"flux":${flux},"energy":"${energy}"}`;
+
+  it.each([
+    { span: undefined, expectedPath: '/json/goes/primary/integral-electrons-1-day.json' },
+    { span: '1-day' as const, expectedPath: '/json/goes/primary/integral-electrons-1-day.json' },
+    { span: '3-day' as const, expectedPath: '/json/goes/primary/integral-electrons-3-day.json' },
+    { span: '7-day' as const, expectedPath: '/json/goes/primary/integral-electrons-7-day.json' },
+  ])('requests $expectedPath for span=$span', async ({ span, expectedPath }) => {
+    // Records from the live 2026-12-13 GOES-19 capture.
+    const raw = [
+      {
+        time_tag: '2026-12-13T17:05:00Z',
+        satellite: 19,
+        flux: 1184.51220703125,
+        energy: '>=2 MeV',
+      },
+      {
+        time_tag: '2026-12-13T17:10:00Z',
+        satellite: 19,
+        flux: 1212.0919189453125,
+        energy: '>=2 MeV',
+      },
+    ];
+    mockFetch.mockResolvedValue(makeResponse(raw));
+
+    const svc = makeService();
+    const electrons =
+      span === undefined
+        ? await svc.getElectronFlux(createMockContext() as never)
+        : await svc.getElectronFlux(createMockContext() as never, span);
+
+    expect(mockFetch.mock.calls[0]?.[0]).toBe(`https://services.swpc.noaa.gov${expectedPath}`);
+    expect(electrons).toEqual([
+      {
+        timeTag: '2026-12-13T17:05:00Z',
+        satellite: 19,
+        fluxPfu: 1184.51220703125,
+        energy: '>=2 MeV',
+      },
+      {
+        timeTag: '2026-12-13T17:10:00Z',
+        satellite: 19,
+        fluxPfu: 1212.0919189453125,
+        energy: '>=2 MeV',
+      },
+    ]);
+  });
+
+  it('filters to >=2 MeV with finite non-negative flux (drops null, NaN, Infinity, -9999, negative fills; keeps 0)', async () => {
+    mockFetch.mockResolvedValue(
+      makeRawResponse(
+        `[${[
+          record('2026-12-13T16:30:00Z', '0'),
+          record('2026-12-13T16:35:00Z', '-0'),
+          record('2026-12-13T16:40:00Z', '-9999'),
+          record('2026-12-13T16:45:00Z', '-100000'),
+          record('2026-12-13T16:50:00Z', '-0.01'),
+          record('2026-12-13T16:55:00Z', 'null'),
+          record('2026-12-13T17:00:00Z', 'NaN'),
+          record('2026-12-13T17:02:00Z', 'Infinity'),
+          record('2026-12-13T17:03:00Z', '-Infinity'),
+          record('2026-12-13T17:05:00Z', '500', '>=0.8 MeV'),
+          record('2026-12-13T17:10:00Z', '1212.0919189453125'),
+        ].join(',')}]`,
+      ),
+    );
+
+    const electrons = await makeService().getElectronFlux(createMockContext() as never);
+
+    expect(electrons).toEqual([
+      { timeTag: '2026-12-13T16:30:00Z', satellite: 19, fluxPfu: 0, energy: '>=2 MeV' },
+      { timeTag: '2026-12-13T16:35:00Z', satellite: 19, fluxPfu: 0, energy: '>=2 MeV' },
+      {
+        timeTag: '2026-12-13T17:10:00Z',
+        satellite: 19,
+        fluxPfu: 1212.0919189453125,
+        energy: '>=2 MeV',
+      },
+    ]);
+    expect(Object.is(electrons[1]!.fluxPfu, 0)).toBe(true);
+  });
+
+  it('normalizes Z-less time tags to UTC and sorts oldest-first regardless of upstream order', async () => {
+    mockFetch.mockResolvedValue(
+      makeResponse([
+        {
+          time_tag: '2026-12-13T17:10:00Z',
+          satellite: 19,
+          flux: 1212.09,
+          energy: '>=2 MeV',
+        },
+        {
+          time_tag: '2026-12-13 17:00:00',
+          satellite: 19,
+          flux: 803.43,
+          energy: '>=2 MeV',
+        },
+        {
+          time_tag: '2026-12-13T17:05:00',
+          satellite: 19,
+          flux: 999.96,
+          energy: '>=2 MeV',
+        },
+      ]),
+    );
+
+    const electrons = await makeService().getElectronFlux(createMockContext() as never);
+
+    expect(electrons.map((e) => [e.timeTag, e.fluxPfu])).toEqual([
+      ['2026-12-13T17:00:00Z', 803.43],
+      ['2026-12-13T17:05:00Z', 999.96],
+      ['2026-12-13T17:10:00Z', 1212.09],
+    ]);
+  });
+
+  it('returns an empty series when no >=2 MeV record carries a finite non-negative flux', async () => {
+    mockFetch.mockResolvedValue(
+      makeRawResponse(
+        `[${[
+          record('2026-12-13T17:00:00Z', 'null'),
+          record('2026-12-13T17:05:00Z', 'NaN'),
+          record('2026-12-13T17:10:00Z', '-100000'),
+          record('2026-12-13T17:10:00Z', '500', '>=0.8 MeV'),
+        ].join(',')}]`,
+      ),
+    );
+
+    expect(await makeService().getElectronFlux(createMockContext() as never)).toEqual([]);
+  });
+
+  it.each([
+    ['object body', '{"error":"maintenance"}'],
+    ['null body', 'null'],
+  ])('throws feed_moved on a non-array 200 JSON %s', async (_label, body) => {
+    mockFetch.mockResolvedValue(makeRawResponse(body));
+
+    await expect(makeService().getElectronFlux(createMockContext() as never)).rejects.toMatchObject(
+      {
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: {
+          reason: 'feed_moved',
+          path: '/json/goes/primary/integral-electrons-1-day.json',
+          retryable: false,
+        },
+      },
+    );
+  });
+
+  it('skips non-object or malformed array elements without throwing TypeError', async () => {
+    mockFetch.mockResolvedValue(
+      makeRawResponse(
+        `[null, "bad", {"energy":">=2 MeV","flux":500}, ${record('2026-12-13T17:10:00Z', '1212.09')}]`,
+      ),
+    );
+
+    const electrons = await makeService().getElectronFlux(createMockContext() as never);
+    expect(electrons).toEqual([
+      {
+        timeTag: '2026-12-13T17:10:00Z',
+        satellite: 19,
+        fluxPfu: 1212.09,
+        energy: '>=2 MeV',
+      },
+    ]);
+  });
+});
+
 describe('SpaceWeatherService.getXrayFlares (#31)', () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -1726,6 +2139,7 @@ describe('SpaceWeatherService Kp feeds (timeTag normalization #13)', () => {
           auroraLatitude: null,
           aRunning: 5,
           stationCount: 8,
+          source: 'noaa-planetary-k-index',
         },
       ]);
     },
@@ -2715,8 +3129,6 @@ describe('SpaceWeatherService.fetchFeed body handling (#25)', () => {
 describe('SpaceWeatherService.getFlareSourceRegions (#60)', () => {
   const EDITED_PATH = '/json/edited_events.json';
 
-  type LoggedCall = { level: string; msg: string; data?: unknown };
-
   /** The edited G18 record for the 2026-11-27 18:41 C3.9 flare (Region 4584). */
   const G18_C39 = SWPC_EDITED_XRA_EVENTS.find(
     (r) => r.observatory === 'G18' && r.begin_datetime === '2026-11-27T18:41:00',
@@ -2744,12 +3156,6 @@ describe('SpaceWeatherService.getFlareSourceRegions (#60)', () => {
 
   /** A flare reduced to the two fields attribution reads. */
   const flare = (satellite: number, beginTime: string) => ({ satellite, beginTime });
-
-  function warningsOf(ctx: unknown): LoggedCall[] {
-    return (ctx as { log: { calls: LoggedCall[] } }).log.calls.filter(
-      (call) => call.level === 'warning',
-    );
-  }
 
   it('requests the edited-events feed', async () => {
     mockFetch.mockResolvedValue(makeResponse([]));
@@ -2953,5 +3359,340 @@ describe('SpaceWeatherService.getFlareSourceRegions (#60)', () => {
       controller.signal.reason,
     );
     expect(warningsOf(ctx)).toHaveLength(0);
+  });
+});
+
+describe('SpaceWeatherService.getKpEstimated1m (#66)', () => {
+  const PATH = '/json/planetary_k_index_1m.json';
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  it('requests the 1-minute Kp feed with maxRetries: 0 and picks the newest usable reading by UTC timeTag', async () => {
+    // Deliberately unsorted + trailing unusable entries to verify time-order selection and skipping.
+    mockFetch.mockResolvedValue(
+      makeRawResponse(
+        `[
+          {"time_tag":"2026-12-13T17:17:00","kp_index":5,"estimated_kp":4.67,"kp":"5M"},
+          {"time_tag":"2026-12-13T17:15:00","kp_index":0,"estimated_kp":0.33,"kp":"0P"},
+          {"time_tag":"2026-12-13T17:18:00","kp_index":null,"estimated_kp":null,"kp":null},
+          {"time_tag":"2026-12-13T17:19:00","kp_index":null,"estimated_kp":NaN,"kp":null},
+          {"time_tag":"2026-12-13T17:20:00","kp_index":-9999,"estimated_kp":-9999,"kp":null},
+          {"time_tag":"2026-12-13T17:21:00","kp_index":10,"estimated_kp":9.33,"kp":null},
+          {"time_tag":"2026-12-13T17:22:00","kp_index":-1,"estimated_kp":-0.33,"kp":null}
+        ]`,
+      ),
+    );
+
+    const result = await makeService().getKpEstimated1m(createMockContext() as never);
+
+    expect(mockFetch.mock.calls[0]?.[0]).toBe(`https://services.swpc.noaa.gov${PATH}`);
+    expect(mockWithRetry.mock.calls[0]?.[1]).toMatchObject({ maxRetries: 0 });
+    expect(result).toEqual({
+      status: 'available',
+      observation: {
+        timeTag: '2026-12-13T17:17:00Z',
+        estimatedKp: 4.67,
+        gScale: 1,
+      },
+    });
+  });
+
+  it('treats estimated_kp 0 as a measured quiet value, not empty', async () => {
+    mockFetch.mockResolvedValue(
+      makeResponse([{ time_tag: '2026-12-13T11:20:00', kp_index: 0, estimated_kp: 0.0, kp: '0Z' }]),
+    );
+
+    const result = await makeService().getKpEstimated1m(createMockContext() as never);
+
+    expect(result).toEqual({
+      status: 'available',
+      observation: {
+        timeTag: '2026-12-13T11:20:00Z',
+        estimatedKp: 0,
+        gScale: 0,
+      },
+    });
+  });
+
+  it('normalizes -0 estimated_kp to positive 0', async () => {
+    mockFetch.mockResolvedValue(
+      makeRawResponse(
+        '[{"time_tag":"2026-12-13T11:20:00","kp_index":0,"estimated_kp":-0.0,"kp":"0Z"}]',
+      ),
+    );
+
+    const result = await makeService().getKpEstimated1m(createMockContext() as never);
+    expect(result.status).toBe('available');
+    if (result.status !== 'available') return;
+    expect(Object.is(result.observation.estimatedKp, 0)).toBe(true);
+  });
+
+  it.each([
+    ['empty array', '[]'],
+    [
+      'all unusable values',
+      '[{"time_tag":"2026-12-13T17:17:00","estimated_kp":null},{"time_tag":"2026-12-13T17:18:00","estimated_kp":-9999}]',
+    ],
+  ])('returns status empty with warning on %s', async (_label, body) => {
+    mockFetch.mockResolvedValue(makeRawResponse(body));
+    const ctx = createMockContext();
+
+    const result = await makeService().getKpEstimated1m(ctx as never);
+
+    expect(result).toEqual({ status: 'empty' });
+    expect(warningsOf(ctx)).toHaveLength(1);
+  });
+
+  it.each([
+    ['non-array JSON', () => mockFetch.mockResolvedValue(makeResponse({ data: [] })), 'feed_moved'],
+    [
+      'missing time_tag',
+      () => mockFetch.mockResolvedValue(makeResponse([{ estimated_kp: 1.0 }])),
+      'feed_moved',
+    ],
+    [
+      'blank time_tag',
+      () => mockFetch.mockResolvedValue(makeResponse([{ time_tag: '   ', estimated_kp: 1.0 }])),
+      'feed_moved',
+    ],
+    [
+      'HTTP 404',
+      () =>
+        mockFetch.mockRejectedValue(
+          new McpError(JsonRpcErrorCode.NotFound, 'HTTP 404', { status: 404 }),
+        ),
+      'feed_moved',
+    ],
+    [
+      'HTTP 503',
+      () =>
+        mockFetch.mockRejectedValue(
+          new McpError(JsonRpcErrorCode.ServiceUnavailable, 'HTTP 503', { status: 503 }),
+        ),
+      'feed_unavailable',
+    ],
+    [
+      'HTML body',
+      () => mockFetch.mockResolvedValue(makeRawResponse('<!DOCTYPE html><html>503</html>')),
+      'feed_unavailable',
+    ],
+    [
+      'unparseable JSON',
+      () => mockFetch.mockResolvedValue(makeRawResponse('{not-json')),
+      'feed_unavailable',
+    ],
+  ])('degrades to unavailable (%s -> %s)', async (_label, setup, reason) => {
+    setup();
+    const ctx = createMockContext();
+
+    const result = await makeService().getKpEstimated1m(ctx as never);
+
+    expect(result).toEqual({ status: 'unavailable', reason });
+    expect(warningsOf(ctx)).toHaveLength(1);
+  });
+
+  it('rethrows caller cancellation unchanged instead of degrading', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    mockFetch.mockRejectedValue(controller.signal.reason);
+    const ctx = createMockContext({ signal: controller.signal });
+
+    await expect(makeService().getKpEstimated1m(ctx as never)).rejects.toBe(
+      controller.signal.reason,
+    );
+  });
+});
+
+describe('SpaceWeatherService.getKpOutlook (#67)', () => {
+  const PATH = '/text/27-day-outlook.txt';
+
+  const SAMPLE_OUTLOOK_TEXT = [
+    ':Product: 27-day Space Weather Outlook Table 27DO.txt',
+    ':Issued: 2026 Dec 07 0344 UTC',
+    '#   UTC      Radio Flux   Planetary   Largest',
+    '#  Date       10.7 cm      A Index    Kp Index',
+    '2026 Dec 07     135           8          3',
+    '2026 Dec 25     125          20          5',
+    '2026 Dec 31     120          10          3',
+    '2027 Jan 01     115           8          3',
+    '2027 Jan 02     115           8          2',
+  ].join('\n');
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  it('parses :Issued:, rows across a year boundary, and uses default retry posture', async () => {
+    mockFetch.mockResolvedValue(makeRawResponse(SAMPLE_OUTLOOK_TEXT));
+
+    const outlook = await makeService().getKpOutlook(createMockContext() as never);
+
+    expect(mockFetch.mock.calls[0]?.[0]).toBe(`https://services.swpc.noaa.gov${PATH}`);
+    // Required leg when opt-in — must NOT override maxRetries to 0.
+    expect(mockWithRetry.mock.calls[0]?.[1]).not.toHaveProperty('maxRetries');
+    expect(outlook.issued).toBe('2026-12-07T03:44:00Z');
+    expect(outlook.days).toEqual([
+      { date: '2026-12-07', largestKp: 3, gScale: 0, apIndex: 8, f107Sfu: 135 },
+      { date: '2026-12-25', largestKp: 5, gScale: 1, apIndex: 20, f107Sfu: 125 },
+      { date: '2026-12-31', largestKp: 3, gScale: 0, apIndex: 10, f107Sfu: 120 },
+      { date: '2027-01-01', largestKp: 3, gScale: 0, apIndex: 8, f107Sfu: 115 },
+      { date: '2027-01-02', largestKp: 2, gScale: 0, apIndex: 8, f107Sfu: 115 },
+    ]);
+  });
+
+  it('sets issued to null when :Issued: is absent and falls back to raw trimmed text when unparseable', async () => {
+    mockFetch.mockResolvedValue(makeRawResponse('2026 Dec 07     135           8          3\n'));
+    const noIssued = await makeService().getKpOutlook(createMockContext() as never);
+    expect(noIssued.issued).toBeNull();
+    expect(noIssued.days).toHaveLength(1);
+
+    mockFetch.mockResolvedValue(
+      makeRawResponse(':Issued: next monday\n2026 Dec 07     135           8          3\n'),
+    );
+    const rawIssued = await makeService().getKpOutlook(createMockContext() as never);
+    expect(rawIssued.issued).toBe('next monday');
+  });
+
+  it('rejects rows with invalid months, impossible dates, or negative/out-of-range values', async () => {
+    mockFetch.mockResolvedValue(
+      makeRawResponse(
+        [
+          ':Issued: 2026 Dec 07 0344 UTC',
+          '2026 Foo 07     135           8          3',
+          '2026 Feb 30     135           8          3',
+          '2026 Dec 08    -10            8          3',
+          '2026 Dec 09     135          -1          3',
+          '2026 Dec 10     135           8         -1',
+          '2026 Dec 11     135           8         10',
+          '2026 Dec 12     125           5          0',
+        ].join('\n'),
+      ),
+    );
+
+    const outlook = await makeService().getKpOutlook(createMockContext() as never);
+    expect(outlook.days).toEqual([
+      { date: '2026-12-12', largestKp: 0, gScale: 0, apIndex: 5, f107Sfu: 125 },
+    ]);
+  });
+
+  it.each([
+    ['empty text', ''],
+    [
+      ':Issued: directive with no rows',
+      ':Product: 27DO\n:Issued: 2026 Dec 07 0344 UTC\n# header\n',
+    ],
+    ['only invalid rows', '2026 Dec 07     135           8         10\n'],
+  ])('throws feed_moved (retryable: false) when body has %s', async (_label, body) => {
+    mockFetch.mockResolvedValue(makeRawResponse(body));
+
+    await expect(makeService().getKpOutlook(createMockContext() as never)).rejects.toMatchObject({
+      data: { reason: 'feed_moved', retryable: false, path: PATH },
+    });
+  });
+
+  it('throws feed_unavailable when the outlook path returns HTML', async () => {
+    mockFetch.mockResolvedValue(makeRawResponse('<!DOCTYPE html><html><body>503</body></html>'));
+
+    await expect(makeService().getKpOutlook(createMockContext() as never)).rejects.toMatchObject({
+      data: { reason: 'feed_unavailable', path: PATH },
+    });
+  });
+});
+
+describe('SpaceWeatherService.getKpDailyIndices (#69)', () => {
+  const PATH = '/text/daily-geomagnetic-indices.txt';
+
+  const SAMPLE_DAILY_TEXT = [
+    ':Product: Daily Geomagnetic Data          DGD.txt',
+    ':Issued: 1530 UT 13 Dec 2026',
+    '#  Date        A     K-indices        A     K-indices        A     K-indices',
+    '2026 11 28    13  3 1 3 3 3 3 3 2    42  3 2 5 5 6 6 4 4    22   4.00  2.67  3.33  3.33  3.67  3.67  4.67  3.33',
+    '2026 12 13    -1  0 0 0 0 0-1-1-1    -1  0 0 0 0 0-1-1-1     2   0.67  0.33  0.00  0.00  0.00 -1.00 -1.00 -1.00',
+  ].join('\n');
+
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  it('fetches with maxRetries: 0 and parses intact + merged station rows into oldest-first 3-hour bins', async () => {
+    mockFetch.mockResolvedValue(makeRawResponse(SAMPLE_DAILY_TEXT));
+
+    const result = await makeService().getKpDailyIndices(createMockContext() as never);
+
+    expect(mockFetch.mock.calls[0]?.[0]).toBe(`https://services.swpc.noaa.gov${PATH}`);
+    expect(mockWithRetry.mock.calls[0]?.[1]).toMatchObject({ maxRetries: 0 });
+    expect(result.status).toBe('available');
+    if (result.status !== 'available') return;
+
+    expect(result.observations).toHaveLength(16);
+    // Minus-third G1 band preserved (4.67 -> G1)
+    expect(result.observations[6]).toEqual({
+      timeTag: '2026-11-28T18:00:00Z',
+      kp: 4.67,
+      gScale: 1,
+      auroraLatitude: 'Aurora possible to ~60° geomagnetic latitude',
+      aRunning: null,
+      stationCount: null,
+      source: 'daily-geomagnetic-indices',
+    });
+    // Merged station row (24 tokens total): 0.00 is measured Kp 0, -1.00 maps to kp: null
+    expect(result.observations[10]).toMatchObject({
+      timeTag: '2026-12-13T06:00:00Z',
+      kp: 0,
+      gScale: 0,
+      source: 'daily-geomagnetic-indices',
+    });
+    expect(result.observations[13]).toEqual({
+      timeTag: '2026-12-13T15:00:00Z',
+      kp: null,
+      gScale: null,
+      auroraLatitude: null,
+      aRunning: null,
+      stationCount: null,
+      source: 'daily-geomagnetic-indices',
+    });
+  });
+
+  it('normalizes -0.00 planetary Kp tokens to positive 0', async () => {
+    mockFetch.mockResolvedValue(
+      makeRawResponse(
+        '2026 11 28     2  0 0 0 0 0 0 0 0     2  0 0 0 0 0 0 0 0     4  -0.00  0.00  0.00  0.00  0.00  0.00  0.00  0.00',
+      ),
+    );
+
+    const result = await makeService().getKpDailyIndices(createMockContext() as never);
+    expect(result.status).toBe('available');
+    if (result.status !== 'available') return;
+    expect(Object.is(result.observations[0]?.kp, 0)).toBe(true);
+  });
+
+  it('skips rows with impossible dates or values > 9 and degrades to feed_moved on zero valid rows', async () => {
+    mockFetch.mockResolvedValue(
+      makeRawResponse(
+        [
+          '2026 02 30     2  0 0 0 0 0 0 0 0     2  0 0 0 0 0 0 0 0     4   1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00',
+          '2026 11 14     2  0 0 0 0 0 0 0 0     2  0 0 0 0 0 0 0 0     4  10.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00',
+        ].join('\n'),
+      ),
+    );
+    const ctx = createMockContext();
+
+    const result = await makeService().getKpDailyIndices(ctx as never);
+
+    expect(result).toEqual({ status: 'unavailable', reason: 'feed_moved' });
+    expect(warningsOf(ctx)).toHaveLength(1);
+  });
+
+  it('rethrows caller cancellation unchanged instead of degrading', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    mockFetch.mockRejectedValue(controller.signal.reason);
+    const ctx = createMockContext({ signal: controller.signal });
+
+    await expect(makeService().getKpDailyIndices(ctx as never)).rejects.toBe(
+      controller.signal.reason,
+    );
   });
 });

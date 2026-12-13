@@ -5,7 +5,11 @@
 
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { KpObservation, NoaaScalesData } from '@/services/space-weather/types.js';
+import type {
+  KpEstimated1mResult,
+  KpObservation,
+  NoaaScalesData,
+} from '@/services/space-weather/types.js';
 
 // Must be hoisted before any imports that reference the service module
 vi.mock('@/services/space-weather/space-weather-service.js', () => ({
@@ -56,6 +60,15 @@ function makeScalesData(gScale = 0, rScale = 0, sScale = 0): NoaaScalesData {
   };
 }
 
+const ESTIMATED_1M_OK: KpEstimated1mResult = {
+  status: 'available',
+  observation: {
+    timeTag: '2026-06-04T14:57:00Z',
+    estimatedKp: 2.33,
+    gScale: 0,
+  },
+};
+
 function makeKpObservations(kp = 0): KpObservation[] {
   return [
     {
@@ -68,6 +81,7 @@ function makeKpObservations(kp = 0): KpObservation[] {
           : 'No significant aurora expected at mid-latitudes',
       aRunning: null,
       stationCount: 12,
+      source: 'noaa-planetary-k-index',
     },
   ];
 }
@@ -81,6 +95,7 @@ describe('getConditions', () => {
     const svc = {
       getNoaaScales: vi.fn().mockResolvedValue(makeScalesData()),
       getKpObserved: vi.fn().mockResolvedValue(makeKpObservations(1)),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
       getForecastDiscussion: vi.fn(),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
@@ -91,6 +106,9 @@ describe('getConditions', () => {
 
     expect(result.currentKp).toBe(1);
     expect(result.currentGScale).toBe(0);
+    expect(result.estimatedKp).toBe(2.33);
+    expect(result.estimatedKpTimeTag).toBe('2026-06-04T14:57:00Z');
+    expect(result.estimatedGScale).toBe(0);
     expect(result.summary).toBe('Quiet conditions — no significant storms active.');
     expect(result.today.G.scale).toBe(0);
     expect(result.today.R.scale).toBe(0);
@@ -113,6 +131,7 @@ describe('getConditions', () => {
     const svc = {
       getNoaaScales: vi.fn().mockResolvedValue(makeScalesData(2, 1, 0)),
       getKpObserved: vi.fn().mockResolvedValue(makeKpObservations(6)),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
 
@@ -131,6 +150,7 @@ describe('getConditions', () => {
     const svc = {
       getNoaaScales: vi.fn().mockResolvedValue(makeScalesData()),
       getKpObserved: vi.fn().mockResolvedValue([]),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
 
@@ -154,6 +174,9 @@ describe('getConditions', () => {
       currentGScale: 2,
       auroraLatitude: 'Aurora possible to ~55° geomagnetic latitude',
       currentKpTimeTag: '2026-06-04T09:00:00Z',
+      estimatedKp: 5.67,
+      estimatedKpTimeTag: '2026-06-04T14:57:00Z',
+      estimatedGScale: 2,
       kpUnavailableBins: ['2026-06-04T12:00:00Z'],
       yesterday: null,
       today: {
@@ -195,6 +218,9 @@ describe('getConditions', () => {
       currentGScale: 0,
       auroraLatitude: 'No significant aurora expected at mid-latitudes',
       currentKpTimeTag: '2026-06-04T12:00:00Z',
+      estimatedKp: 2.33,
+      estimatedKpTimeTag: '2026-06-04T14:57:00Z',
+      estimatedGScale: 0,
       kpUnavailableBins: [],
       yesterday: null,
       today: {
@@ -234,6 +260,9 @@ describe('getConditions', () => {
       currentGScale: 0,
       auroraLatitude: 'No significant aurora expected at mid-latitudes',
       currentKpTimeTag: '2026-06-04T12:00:00Z',
+      estimatedKp: null,
+      estimatedKpTimeTag: null,
+      estimatedGScale: null,
       kpUnavailableBins: [],
       yesterday: {
         date: '2026-06-03',
@@ -290,6 +319,9 @@ describe('getConditions', () => {
         currentGScale: 0,
         auroraLatitude: 'No significant aurora expected at mid-latitudes',
         currentKpTimeTag: '2026-06-04T12:00:00Z',
+        estimatedKp: null,
+        estimatedKpTimeTag: null,
+        estimatedGScale: null,
         kpUnavailableBins: [],
         yesterday: null,
         today: {
@@ -346,6 +378,7 @@ describe('getConditions', () => {
     const svc = {
       getNoaaScales: vi.fn().mockResolvedValue(scalesWithForecast),
       getKpObserved: vi.fn().mockResolvedValue(makeKpObservations(1)),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
 
@@ -420,6 +453,7 @@ describe('getConditions forecast R/S probabilities (#23)', () => {
     const svc = {
       getNoaaScales: vi.fn().mockResolvedValue(makeProbabilityForecastScales()),
       getKpObserved: vi.fn().mockResolvedValue(makeKpObservations(1)),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
     const ctx = createMockContext({ errors: getConditions.errors });
@@ -521,6 +555,7 @@ describe('getConditions unissued levels (#47)', () => {
     mockGetSpaceWeatherService.mockReturnValue({
       getNoaaScales: vi.fn().mockResolvedValue(scales),
       getKpObserved: vi.fn().mockResolvedValue(makeKpObservations(1)),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
     } as never);
     const ctx = createMockContext({ errors: getConditions.errors });
     return getConditions.handler(getConditions.input.parse({}), ctx);
@@ -591,6 +626,7 @@ describe('getConditions yesterday (#34)', () => {
     mockGetSpaceWeatherService.mockReturnValue({
       getNoaaScales: vi.fn().mockResolvedValue({ ...makeScalesData(), yesterday }),
       getKpObserved: vi.fn().mockResolvedValue(makeKpObservations(1)),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
     } as never);
     const ctx = createMockContext({ errors: getConditions.errors });
     return getConditions.handler(getConditions.input.parse({}), ctx);
@@ -740,6 +776,7 @@ describe('getConditions include_discussion (#32)', () => {
     const svc = {
       getNoaaScales: vi.fn().mockResolvedValue(makeScalesData()),
       getKpObserved: vi.fn().mockResolvedValue(makeKpObservations(1)),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
       getForecastDiscussion: vi.fn().mockResolvedValue(DISCUSSION),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
@@ -818,6 +855,7 @@ describe('getConditions include_discussion (#32)', () => {
     const svc = {
       getNoaaScales: vi.fn().mockResolvedValue(makeScalesData()),
       getKpObserved: vi.fn().mockResolvedValue(makeKpObservations(1)),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
       getForecastDiscussion: vi.fn().mockRejectedValue(
         Object.assign(new Error('discussion feed gone'), {
           data: { reason: 'feed_moved', path: '/text/discussion.txt' },
@@ -831,4 +869,79 @@ describe('getConditions include_discussion (#32)', () => {
       getConditions.handler(getConditions.input.parse({ include_discussion: true }), ctx),
     ).rejects.toMatchObject({ data: { reason: 'feed_moved', path: '/text/discussion.txt' } });
   });
+});
+
+describe('getConditions provisional 1-minute estimated Kp (#66)', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  it('exposes provisional 1-min Kp separately from currentKp and renders it in format()', async () => {
+    mockGetSpaceWeatherService.mockReturnValue({
+      getNoaaScales: vi.fn().mockResolvedValue(makeScalesData()),
+      getKpObserved: vi.fn().mockResolvedValue(makeKpObservations(0)),
+      getKpEstimated1m: vi.fn().mockResolvedValue({
+        status: 'available',
+        observation: {
+          timeTag: '2026-06-04T14:57:00Z',
+          estimatedKp: 4.67,
+          gScale: 1,
+        },
+      }),
+    } as never);
+    const ctx = createMockContext({ errors: getConditions.errors });
+    const noticeSpy = vi.spyOn(ctx.enrich, 'notice');
+
+    const result = getConditions.output.parse(
+      await getConditions.handler(getConditions.input.parse({}), ctx),
+    );
+    expect(result.currentKp).toBe(0);
+    expect(result.estimatedKp).toBe(4.67);
+    expect(result.estimatedKpTimeTag).toBe('2026-06-04T14:57:00Z');
+    expect(result.estimatedGScale).toBe(1);
+    expect(noticeSpy).not.toHaveBeenCalled();
+
+    const text = (getConditions.format!(result)[0] as { text: string }).text;
+    expect(text).toContain(
+      '**1-min Estimated Kp (provisional):** 4.67 (G1), at 2026-06-04T14:57:00Z',
+    );
+  });
+
+  it.each([
+    [
+      'feed_unavailable',
+      { status: 'unavailable' as const, reason: 'feed_unavailable' as const },
+      'Retry in 30–60 seconds',
+    ],
+    [
+      'feed_moved',
+      { status: 'unavailable' as const, reason: 'feed_moved' as const },
+      'Retrying will not help',
+    ],
+    ['empty', { status: 'empty' as const }, 'no usable readings'],
+  ])(
+    'degrades cleanly to null with enrichment notice on %s',
+    async (_label, estResult, expected) => {
+      mockGetSpaceWeatherService.mockReturnValue({
+        getNoaaScales: vi.fn().mockResolvedValue(makeScalesData()),
+        getKpObserved: vi.fn().mockResolvedValue(makeKpObservations(2)),
+        getKpEstimated1m: vi.fn().mockResolvedValue(estResult),
+      } as never);
+      const ctx = createMockContext({ errors: getConditions.errors });
+      const noticeSpy = vi.spyOn(ctx.enrich, 'notice');
+
+      const result = getConditions.output.parse(
+        await getConditions.handler(getConditions.input.parse({}), ctx),
+      );
+      expect(result.currentKp).toBe(2);
+      expect(result.estimatedKp).toBeNull();
+      expect(result.estimatedKpTimeTag).toBeNull();
+      expect(result.estimatedGScale).toBeNull();
+      expect(noticeSpy).toHaveBeenCalledTimes(1);
+      expect(noticeSpy.mock.calls[0]?.[0]).toContain(expected);
+
+      const text = (getConditions.format!(result)[0] as { text: string }).text;
+      expect(text).toContain('**1-min Estimated Kp (provisional):** unavailable');
+    },
+  );
 });

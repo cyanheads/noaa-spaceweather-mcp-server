@@ -5,7 +5,13 @@
 
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { KpForecast, KpObservation } from '@/services/space-weather/types.js';
+import type {
+  KpDailyIndicesResult,
+  KpEstimated1mResult,
+  KpForecast,
+  KpObservation,
+  KpOutlook,
+} from '@/services/space-weather/types.js';
 
 // Partial mock: stub the service accessor but keep the real `kpToGScale` export,
 // which the tool now imports from this module (issue #11) and the G-scale
@@ -24,8 +30,21 @@ import { getSpaceWeatherService } from '@/services/space-weather/space-weather-s
 
 const mockGetSpaceWeatherService = vi.mocked(getSpaceWeatherService);
 
+const ESTIMATED_1M_OK: KpEstimated1mResult = {
+  status: 'available',
+  observation: {
+    timeTag: '2026-06-04T14:57:00Z',
+    estimatedKp: 2.33,
+    gScale: 0,
+  },
+};
+
 /** Build Kp observation records spanning the last N hours. */
-function makeObservations(count: number, baseKp = 3): KpObservation[] {
+function makeObservations(
+  count: number,
+  baseKp = 3,
+  source: KpObservation['source'] = 'noaa-planetary-k-index',
+): KpObservation[] {
   const now = new Date();
   return Array.from({ length: count }, (_, i) => {
     const t = new Date(now.getTime() - (count - i) * 3 * 60 * 60 * 1000);
@@ -40,6 +59,7 @@ function makeObservations(count: number, baseKp = 3): KpObservation[] {
           : 'No significant aurora expected at mid-latitudes',
       aRunning: null,
       stationCount: 10,
+      source,
     };
   });
 }
@@ -110,6 +130,9 @@ describe('getKpIndex', () => {
     const svc = {
       getKpObserved: vi.fn().mockResolvedValue(observations),
       getKpForecast: vi.fn().mockResolvedValue(forecasts),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
+      getKpDailyIndices: vi.fn(),
+      getKpOutlook: vi.fn(),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
 
@@ -124,16 +147,23 @@ describe('getKpIndex', () => {
     expect(result.forecast).toHaveLength(expectedForwardCount);
     expect(result.currentKp).toBeGreaterThanOrEqual(0);
     expect(result.currentGScale).toBeGreaterThanOrEqual(0);
+    expect(result.estimatedKp).toBe(2.33);
+    expect(result.estimatedKpTimeTag).toBe('2026-06-04T14:57:00Z');
+    expect(result.estimatedGScale).toBe(0);
+    expect(result.outlook).toBeNull();
+    expect(svc.getKpDailyIndices).not.toHaveBeenCalled();
+    expect(svc.getKpOutlook).not.toHaveBeenCalled();
     expect(result.observedCount).toBe(result.observed.length);
-    // gLabel must be derived from gScale
+    // gLabel must be derived from gScale, and every bin carries its source
     for (const r of result.observed) {
       expect(r.gLabel).toBe(`G${r.gScale}`);
+      expect(r.source).toBe('noaa-planetary-k-index');
     }
   });
 
-  it('extends window to 7 days when requested', async () => {
+  it('extends window to 7 days without fetching daily geomagnetic indices', async () => {
     // Put observations spread over 7 days
-    const observations = Array.from({ length: 56 }, (_, i) => {
+    const observations: KpObservation[] = Array.from({ length: 56 }, (_, i) => {
       const t = new Date(Date.now() - i * 3 * 60 * 60 * 1000);
       return {
         timeTag: t.toISOString(),
@@ -142,11 +172,14 @@ describe('getKpIndex', () => {
         auroraLatitude: 'No significant aurora expected at mid-latitudes',
         aRunning: null,
         stationCount: 10,
+        source: 'noaa-planetary-k-index',
       };
     });
     const svc = {
       getKpObserved: vi.fn().mockResolvedValue(observations),
       getKpForecast: vi.fn().mockResolvedValue([]),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
+      getKpDailyIndices: vi.fn(),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
 
@@ -154,9 +187,10 @@ describe('getKpIndex', () => {
     const input = getKpIndex.input.parse({ window_days: 7 });
     const result = await getKpIndex.handler(input, ctx);
 
-    // Should return more observations for 7 days vs 1 day
+    // Should return more observations for 7 days vs 1 day, with zero daily-file calls
     expect(result.observedCount).toBeGreaterThan(0);
     expect(result.observed.length).toBe(result.observedCount);
+    expect(svc.getKpDailyIndices).not.toHaveBeenCalled();
   });
 
   it('forecast[] contains only forward-looking entries (estimated/predicted), not observed history (regression #7)', async () => {
@@ -165,6 +199,7 @@ describe('getKpIndex', () => {
     const svc = {
       getKpObserved: vi.fn().mockResolvedValue(observations),
       getKpForecast: vi.fn().mockResolvedValue(mixedFeed),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
 
@@ -209,6 +244,7 @@ describe('getKpIndex', () => {
     const svc = {
       getKpObserved: vi.fn().mockResolvedValue(observations),
       getKpForecast: vi.fn().mockResolvedValue(forecasts),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
 
@@ -247,6 +283,7 @@ describe('getKpIndex', () => {
     const svc = {
       getKpObserved: vi.fn().mockResolvedValue(makeObservations(2, 2)),
       getKpForecast: vi.fn().mockResolvedValue(forecasts),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
 
@@ -272,6 +309,7 @@ describe('getKpIndex', () => {
     const svc = {
       getKpObserved: vi.fn().mockResolvedValue(makeObservations(2, 2)),
       getKpForecast: vi.fn().mockResolvedValue(forecasts),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
 
@@ -282,10 +320,15 @@ describe('getKpIndex', () => {
     expect(text).toContain('Kp 4.67 | G-scale 1 (G1) (G1)');
   });
 
-  it('rejects window_days out of range via Zod validation', () => {
-    // window_days is constrained to 1–7 by .min(1).max(7); Zod throws before the handler runs.
+  it('rejects window_days out of range and non-boolean include_outlook via Zod validation', () => {
+    // window_days is constrained to 1–30 by .min(1).max(30); Zod throws before the handler runs.
     expect(() => getKpIndex.input.parse({ window_days: 0 })).toThrow();
-    expect(() => getKpIndex.input.parse({ window_days: 8 })).toThrow();
+    expect(() => getKpIndex.input.parse({ window_days: 31 })).toThrow();
+    expect(getKpIndex.input.parse({ window_days: 30 })).toEqual({
+      window_days: 30,
+      include_outlook: false,
+    });
+    expect(() => getKpIndex.input.parse({ include_outlook: 'yes' })).toThrow();
   });
 
   it('returns a null headline when no observation in the window has a value (#55)', async () => {
@@ -298,6 +341,7 @@ describe('getKpIndex', () => {
         auroraLatitude: 'Aurora possible to ~60° geomagnetic latitude',
         aRunning: null,
         stationCount: 10,
+        source: 'noaa-planetary-k-index',
       },
       {
         timeTag: new Date(Date.now() - 9 * 24 * 60 * 60 * 1000).toISOString(),
@@ -306,11 +350,13 @@ describe('getKpIndex', () => {
         auroraLatitude: null,
         aRunning: null,
         stationCount: null,
+        source: 'noaa-planetary-k-index',
       },
     ];
     const svc = {
       getKpObserved: vi.fn().mockResolvedValue(oldObservations),
       getKpForecast: vi.fn().mockResolvedValue([]),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
 
@@ -334,22 +380,28 @@ describe('getKpIndex', () => {
       currentGScale: null,
       auroraLatitude: null,
       currentKpTimeTag: null,
+      estimatedKp: null,
+      estimatedKpTimeTag: null,
+      estimatedGScale: null,
       kpUnavailableBins: ['2026-06-04T09:00:00Z', '2026-06-04T12:00:00Z'],
       forecastUnavailableBins: ['2026-06-04T18:00:00Z'],
       observedCount: 0,
+      outlook: null,
     });
     const text = (getKpIndex.format!(output)[0] as { text: string }).text;
 
     expect(text).toContain('**Current Kp:** unavailable\n');
+    expect(text).toContain('**1-min Estimated Kp (provisional):** unavailable\n');
     // No Kp or G number and no aurora guidance stand in for the missing value.
     expect(text).not.toMatch(/Kp \d|G\d|\*\*Aurora:\*\*|aurora/);
     expect(text).toContain(
       '**Observed bins without a value:** 2026-06-04T09:00:00Z, 2026-06-04T12:00:00Z',
     );
     expect(text).toContain('**Forecast bins without a value:** 2026-06-04T18:00:00Z');
+    expect(text).not.toContain('27-Day Outlook');
   });
 
-  it('formats output with Kp header and both series', () => {
+  it('formats output with Kp header, provisional 1-min Kp, source tags, and both series', () => {
     const output = {
       observed: [
         {
@@ -358,6 +410,7 @@ describe('getKpIndex', () => {
           gScale: 1,
           gLabel: 'G1',
           auroraLatitude: 'Aurora possible to ~60° geomagnetic latitude',
+          source: 'noaa-planetary-k-index' as const,
         },
       ],
       forecast: [
@@ -374,18 +427,27 @@ describe('getKpIndex', () => {
       currentGScale: 1,
       auroraLatitude: 'Aurora possible to ~60° geomagnetic latitude',
       currentKpTimeTag: '2026-06-04T12:00:00Z',
+      estimatedKp: 5.67,
+      estimatedKpTimeTag: '2026-06-04T14:57:00Z',
+      estimatedGScale: 2,
       kpUnavailableBins: [],
       forecastUnavailableBins: [],
       observedCount: 1,
+      outlook: null,
     };
     const blocks = getKpIndex.format!(output);
     const text = (blocks[0] as { text: string }).text;
     expect(text).toContain('Kp 5');
     expect(text).toContain('G1');
+    expect(text).toContain('[noaa-planetary-k-index]');
     expect(text).toContain('Forecast');
     expect(text).toContain('Aurora possible to ~60°');
     expect(text).toContain('**Current Kp:** 5 (G1), 3-hour bin from 2026-06-04T12:00:00Z');
+    expect(text).toContain(
+      '**1-min Estimated Kp (provisional):** 5.67 (G2), at 2026-06-04T14:57:00Z',
+    );
     expect(text).not.toContain('bins without a value');
+    expect(text).not.toContain('27-Day Outlook');
   });
 
   it('excludes an observed reading whose true time is just before the window cutoff, where string compare would wrongly include it (#17)', async () => {
@@ -405,6 +467,7 @@ describe('getKpIndex', () => {
         auroraLatitude: 'No significant aurora expected at mid-latitudes',
         aRunning: null,
         stationCount: 8,
+        source: 'noaa-planetary-k-index',
       },
       {
         timeTag: insideTag,
@@ -413,11 +476,13 @@ describe('getKpIndex', () => {
         auroraLatitude: 'Aurora possible to ~60° geomagnetic latitude',
         aRunning: null,
         stationCount: 8,
+        source: 'noaa-planetary-k-index',
       },
     ];
     const svc = {
       getKpObserved: vi.fn().mockResolvedValue(observations),
       getKpForecast: vi.fn().mockResolvedValue([]),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
     };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
 
@@ -430,6 +495,185 @@ describe('getKpIndex', () => {
     expect(times).toContain(insideTag);
     expect(result.observedCount).toBe(1);
     expect(result.currentKp).toBe(5); // latest in-window reading
+  });
+});
+
+describe('getKpIndex 27-day outlook (#67) & extended 30-day history (#69) & 1-min Kp (#66)', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-13T17:20:00Z'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  const SAMPLE_OUTLOOK: KpOutlook = {
+    issued: '2026-12-07T03:44:00Z',
+    days: [
+      { date: '2026-12-31', largestKp: 5, gScale: 1, apIndex: 20, f107Sfu: 125 },
+      { date: '2027-01-01', largestKp: 3, gScale: 0, apIndex: 8, f107Sfu: 115 },
+    ],
+  };
+
+  it('fetches and formats the 27-day outlook when include_outlook is true (#67)', async () => {
+    const svc = {
+      getKpObserved: vi.fn().mockResolvedValue(makeObservations(2, 2)),
+      getKpForecast: vi.fn().mockResolvedValue([]),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
+      getKpOutlook: vi.fn().mockResolvedValue(SAMPLE_OUTLOOK),
+    };
+    mockGetSpaceWeatherService.mockReturnValue(svc as never);
+    const ctx = createMockContext({ errors: getKpIndex.errors });
+
+    const result = getKpIndex.output.parse(
+      await getKpIndex.handler(getKpIndex.input.parse({ include_outlook: true }), ctx),
+    );
+    expect(svc.getKpOutlook).toHaveBeenCalledTimes(1);
+    expect(result.outlook).toEqual(SAMPLE_OUTLOOK);
+
+    const text = (getKpIndex.format!(result)[0] as { text: string }).text;
+    expect(text).toContain('### 27-Day Outlook');
+    expect(text).toContain('_Issued 2026-12-07T03:44:00Z_');
+    expect(text).toContain('2026-12-31: Largest Kp 5 (G1) | Ap 20 | F10.7 125 sfu');
+    expect(text).toContain('2027-01-01: Largest Kp 3 (G0) | Ap 8 | F10.7 115 sfu');
+  });
+
+  it('formats outlook cleanly when issued is null (#67)', () => {
+    const output = getKpIndex.output.parse({
+      observed: [],
+      forecast: [],
+      currentKp: null,
+      currentGScale: null,
+      auroraLatitude: null,
+      currentKpTimeTag: null,
+      estimatedKp: null,
+      estimatedKpTimeTag: null,
+      estimatedGScale: null,
+      kpUnavailableBins: [],
+      forecastUnavailableBins: [],
+      observedCount: 0,
+      outlook: { issued: null, days: SAMPLE_OUTLOOK.days },
+    });
+    const text = (getKpIndex.format!(output)[0] as { text: string }).text;
+    expect(text).toContain('### 27-Day Outlook');
+    expect(text).toContain('_Issue time not stated in the product._');
+  });
+
+  it('merges strictly older daily bins before JSON bins for window_days > 7 and preserves source tags (#69)', async () => {
+    const jsonObs: KpObservation[] = [
+      {
+        timeTag: '2026-12-06T00:00:00Z',
+        kp: 3,
+        gScale: 0,
+        auroraLatitude: 'No significant aurora expected at mid-latitudes',
+        aRunning: 12,
+        stationCount: 8,
+        source: 'noaa-planetary-k-index',
+      },
+      {
+        timeTag: '2026-12-13T12:00:00Z',
+        kp: 0,
+        gScale: 0,
+        auroraLatitude: 'No significant aurora expected at mid-latitudes',
+        aRunning: 2,
+        stationCount: 8,
+        source: 'noaa-planetary-k-index',
+      },
+    ];
+    const dailyResult: KpDailyIndicesResult = {
+      status: 'available',
+      observations: [
+        // Before 15-day cutoff (2026-11-28T17:20:00Z) — must be sliced out
+        {
+          timeTag: '2026-11-20T00:00:00Z',
+          kp: 2,
+          gScale: 0,
+          auroraLatitude: 'No significant aurora expected at mid-latitudes',
+          aRunning: null,
+          stationCount: null,
+          source: 'daily-geomagnetic-indices',
+        },
+        // Inside 15-day window and strictly older than JSON — kept
+        {
+          timeTag: '2026-12-04T00:00:00Z',
+          kp: 4.67,
+          gScale: 1,
+          auroraLatitude: 'Aurora possible to ~60° geomagnetic latitude',
+          aRunning: null,
+          stationCount: null,
+          source: 'daily-geomagnetic-indices',
+        },
+        // Overlapping JSON earliest bin — skipped in favor of JSON
+        {
+          timeTag: '2026-12-06T00:00:00Z',
+          kp: 9,
+          gScale: 5,
+          auroraLatitude: 'Aurora possible to ~40° geomagnetic latitude',
+          aRunning: null,
+          stationCount: null,
+          source: 'daily-geomagnetic-indices',
+        },
+      ],
+    };
+    const svc = {
+      getKpObserved: vi.fn().mockResolvedValue(jsonObs),
+      getKpForecast: vi.fn().mockResolvedValue([]),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
+      getKpDailyIndices: vi.fn().mockResolvedValue(dailyResult),
+    };
+    mockGetSpaceWeatherService.mockReturnValue(svc as never);
+    const ctx = createMockContext({ errors: getKpIndex.errors });
+
+    const result = getKpIndex.output.parse(
+      await getKpIndex.handler(getKpIndex.input.parse({ window_days: 15 }), ctx),
+    );
+    expect(svc.getKpDailyIndices).toHaveBeenCalledTimes(1);
+    expect(result.observed.map((r) => [r.timeTag, r.kp, r.gScale, r.source])).toEqual([
+      ['2026-12-04T00:00:00Z', 4.67, 1, 'daily-geomagnetic-indices'],
+      ['2026-12-06T00:00:00Z', 3, 0, 'noaa-planetary-k-index'],
+      ['2026-12-13T12:00:00Z', 0, 0, 'noaa-planetary-k-index'],
+    ]);
+    const text = (getKpIndex.format!(result)[0] as { text: string }).text;
+    expect(text).toContain('[daily-geomagnetic-indices]');
+    expect(text).toContain('[noaa-planetary-k-index]');
+  });
+
+  it('composes 1-minute and daily-indices degradation notices into one ctx.enrich.notice call (#66, #69)', async () => {
+    const jsonObs: KpObservation[] = [
+      {
+        timeTag: '2026-12-06T00:00:00Z',
+        kp: 2,
+        gScale: 0,
+        auroraLatitude: 'No significant aurora expected at mid-latitudes',
+        aRunning: 7,
+        stationCount: 8,
+        source: 'noaa-planetary-k-index',
+      },
+    ];
+    const svc = {
+      getKpObserved: vi.fn().mockResolvedValue(jsonObs),
+      getKpForecast: vi.fn().mockResolvedValue([]),
+      getKpEstimated1m: vi
+        .fn()
+        .mockResolvedValue({ status: 'unavailable', reason: 'feed_unavailable' }),
+      getKpDailyIndices: vi.fn().mockResolvedValue({ status: 'unavailable', reason: 'feed_moved' }),
+    };
+    mockGetSpaceWeatherService.mockReturnValue(svc as never);
+    const ctx = createMockContext({ errors: getKpIndex.errors });
+    const noticeSpy = vi.spyOn(ctx.enrich, 'notice');
+
+    const result = await getKpIndex.handler(getKpIndex.input.parse({ window_days: 30 }), ctx);
+
+    expect(result.estimatedKp).toBeNull();
+    expect(result.observed).toHaveLength(1);
+    expect(noticeSpy).toHaveBeenCalledTimes(1);
+    const combined = noticeSpy.mock.calls[0]?.[0] ?? '';
+    expect(combined).toContain('Provisional 1-minute estimated Kp is unavailable');
+    expect(combined).toContain('Retry in 30–60 seconds');
+    expect(combined).toContain('2026-11-13 to 2026-12-06 UTC');
+    expect(combined).toContain('Retrying will not help');
   });
 });
 
@@ -458,10 +702,12 @@ describe('getKpIndex window across daylight-saving transitions (#58)', () => {
       auroraLatitude: 'No significant aurora expected at mid-latitudes',
       aRunning: null,
       stationCount: 8,
+      source: 'noaa-planetary-k-index',
     }));
     mockGetSpaceWeatherService.mockReturnValue({
       getKpObserved: vi.fn().mockResolvedValue(observations),
       getKpForecast: vi.fn().mockResolvedValue([]),
+      getKpEstimated1m: vi.fn().mockResolvedValue(ESTIMATED_1M_OK),
     } as never);
     const result = await getKpIndex.handler(
       getKpIndex.input.parse({ window_days: windowDays }),

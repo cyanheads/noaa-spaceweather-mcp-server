@@ -15,7 +15,7 @@ import { allToolDefinitions } from '@/mcp-server/tools/definitions/index.js';
  * output schemas (output fields plus enrichment fields, framework error
  * envelope excluded — the framework builds that from `errors[]`).
  */
-const OUTPUT_DESCRIPTION_BUDGET_BYTES = 14_300;
+const OUTPUT_DESCRIPTION_BUDGET_BYTES = 15_900;
 
 type JsonNode = unknown;
 

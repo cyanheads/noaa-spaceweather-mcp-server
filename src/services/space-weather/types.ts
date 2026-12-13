@@ -3,6 +3,13 @@
  * @module services/space-weather/types
  */
 
+/**
+ * Declared failure reasons every tool's `errors[]` exposes for an upstream feed failure.
+ * Splits on whether retrying can help: `feed_unavailable` is transient, `feed_moved` is
+ * permanent (4xx/501/unfollowable redirect or a body not in its documented shape).
+ */
+export type FeedFailureReason = 'feed_unavailable' | 'feed_moved';
+
 // ── NOAA Scale types ───────────────────────────────────────────────────────
 
 /**
@@ -112,10 +119,15 @@ export interface ForecastDiscussion {
 
 // ── Kp index types ─────────────────────────────────────────────────────────
 
+/** SWPC feed an observed 3-hour Kp bin came from. */
+export type KpObservationSource = 'noaa-planetary-k-index' | 'daily-geomagnetic-indices';
+
 /** Fields every observed Kp bin carries, with or without a Kp value. */
 interface KpObservationBin {
   /** Running mean of geomagnetic activity. */
   aRunning: number | null;
+  /** SWPC feed this observed bin came from. */
+  source: KpObservationSource;
   /** Number of stations contributing. */
   stationCount: number | null;
   /** ISO 8601 time tag for the start of the 3-hour interval. */
@@ -134,7 +146,7 @@ export interface MeasuredKpObservation extends KpObservationBin {
 
 /**
  * An observed Kp bin the feed carried no value for: the Kp was absent, null,
- * unparseable, a bare `NaN` token, or the -9999 fill. Nothing is derived from it.
+ * unparseable, a bare `NaN` token, or the -9999 / -1.00 fill. Nothing is derived from it.
  */
 export interface UnavailableKpObservation extends KpObservationBin {
   auroraLatitude: null;
@@ -144,6 +156,69 @@ export interface UnavailableKpObservation extends KpObservationBin {
 
 /** One observed Kp bin, discriminated on whether `kp` carries a value. */
 export type KpObservation = MeasuredKpObservation | UnavailableKpObservation;
+
+/**
+ * One provisional 1-minute estimated planetary Kp reading from
+ * `/json/planetary_k_index_1m.json`. Provisional — the official planetary Kp is the
+ * completed 3-hour bin, and this reading is distinct from the forecast feed's
+ * `"estimated"` 3-hour projection for the bin in progress.
+ */
+export interface KpEstimated1mObservation {
+  /** Provisional 1-minute estimated Kp value (0–9, in thirds). */
+  estimatedKp: number;
+  /** NOAA G-scale level (0–5) derived from `estimatedKp` via `kpToGScale`. */
+  gScale: number;
+  /** ISO 8601 UTC observation time. */
+  timeTag: string;
+}
+
+/**
+ * Best-effort read of SWPC's 1-minute estimated Kp feed: the newest usable reading,
+ * `empty` when the feed answered in shape with no usable reading, or `unavailable`
+ * with the declared failure reason (`feed_unavailable` vs `feed_moved`).
+ */
+export type KpEstimated1mResult =
+  | { status: 'available'; observation: KpEstimated1mObservation }
+  | { status: 'empty' }
+  | { status: 'unavailable'; reason: FeedFailureReason };
+
+/**
+ * Best-effort read of SWPC's 30-day Daily Geomagnetic Data text product
+ * (`/text/daily-geomagnetic-indices.txt`): 3-hour planetary Kp bins oldest-first, or
+ * `unavailable` with the declared failure reason so callers keep the ~7-day JSON series.
+ */
+export type KpDailyIndicesResult =
+  | { status: 'available'; observations: KpObservation[] }
+  | { status: 'unavailable'; reason: FeedFailureReason };
+
+/** One UTC day in SWPC's weekly 27-day Space Weather Outlook Table. */
+export interface KpOutlookDay {
+  /** Predicted planetary A index (non-negative integer). */
+  apIndex: number;
+  /** UTC calendar date, e.g. "2026-12-07". */
+  date: string;
+  /** Predicted 10.7 cm solar radio flux in sfu (non-negative integer). */
+  f107Sfu: number;
+  /** NOAA G-scale level (0–5) derived from `largestKp` via `kpToGScale`. */
+  gScale: number;
+  /** Predicted daily largest whole-number Kp (0–9). */
+  largestKp: number;
+}
+
+/**
+ * SWPC's weekly 27-day Space Weather Outlook Table (`/text/27-day-outlook.txt`).
+ * Published weekly with 27 inclusive UTC rows starting on its issue day, returned
+ * as published (past dates included).
+ */
+export interface KpOutlook {
+  /** Daily outlook rows in product order. */
+  days: KpOutlookDay[];
+  /**
+   * Issue time as ISO 8601 UTC from the `:Issued:` directive; raw trimmed text when
+   * unparseable, or null when the directive is absent.
+   */
+  issued: string | null;
+}
 
 /** One Kp forecast point. */
 export interface KpForecast {
@@ -289,9 +364,7 @@ export interface XrayFlare {
  * flare with no edited record yet can still be credited later.
  */
 export type FlareSourceRegion =
-  | { status: 'assigned'; region: number }
-  | { status: 'unassigned' }
-  | { status: 'not_yet_edited' };
+  { status: 'assigned'; region: number } | { status: 'unassigned' } | { status: 'not_yet_edited' };
 
 /**
  * Flare source-region attribution read from SWPC's edited-events feed: a lookup when the
@@ -306,7 +379,7 @@ export type FlareRegionAttribution =
       /** Attribute one flare by its own satellite's edited record for its onset minute. */
       regionOf: (flare: Pick<XrayFlare, 'beginTime' | 'satellite'>) => FlareSourceRegion;
     }
-  | { status: 'unavailable'; reason: 'feed_unavailable' | 'feed_moved' };
+  | { status: 'unavailable'; reason: FeedFailureReason };
 
 /**
  * One daily F10.7 solar radio flux report, measured at 2800 MHz by the Penticton
@@ -423,6 +496,25 @@ export interface ProtonFlux {
   timeTag: string;
 }
 
+/** Rolling span selector for the GOES primary ≥2 MeV integral electron feeds. */
+export type ElectronFeedSpan = '1-day' | '3-day' | '7-day';
+
+/**
+ * One integral electron flux reading from GOES (≥2 MeV channel), ordered oldest-first.
+ * Records without a finite non-negative flux (null, repaired `NaN`/`Infinity`, `-9999`,
+ * or negative fills) are excluded by the service.
+ */
+export interface ElectronFlux {
+  /** Energy channel, e.g. ">=2 MeV". */
+  energy: string;
+  /** Flux in particle flux units (pfu); finite and ≥ 0. */
+  fluxPfu: number;
+  /** Satellite number. */
+  satellite: number;
+  /** ISO 8601 UTC time tag. */
+  timeTag: string;
+}
+
 // ── Alert types ────────────────────────────────────────────────────────────
 
 /** Parsed SWPC alert/watch/warning. */
@@ -504,13 +596,16 @@ export interface SpaceWeatherAlert {
   /** Validity-window start as ISO 8601 UTC ("Valid From"/"Begin Time" line), null if absent. */
   validFrom: string | null;
   /**
-   * Validity-window end as ISO 8601 UTC, null when nothing in the body states one.
-   * Read from a "Valid To" / "Now Valid Until" / "End Time" label when the product
+   * Validity-window end as ISO 8601 UTC, null when nothing in the body states or implies
+   * one. Read from a "Valid To" / "Now Valid Until" / "End Time" label when the product
    * carries one. A Watch carries none, so its end is derived from the "Highest Storm
    * Level Predicted by Day:" list instead: the end of the last listed UTC day whose
    * level is not "None" (a trailing None day forecasts quiet rather than extending
    * coverage), with the year taken from `issueDatetime`. A cancellation's "Cancelled
-   * Level Predicted:" list is a different header and yields nothing.
+   * Level Predicted:" list is a different header and yields nothing. A non-cancelled
+   * K-index Alert (`ALTK0n`) carries no end label either, so its end is derived from its
+   * "Synoptic Period:" (`HHMM-HHMM`, optional trailing `UTC`; `2400` rolls to `00:00:00Z`
+   * the next UTC day) on the UTC date of "Threshold Reached:".
    */
   validTo: string | null;
 }

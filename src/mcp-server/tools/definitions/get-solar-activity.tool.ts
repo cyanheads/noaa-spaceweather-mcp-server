@@ -7,7 +7,12 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getSpaceWeatherService } from '@/services/space-weather/space-weather-service.js';
-import type { FlareRegionAttribution, FlareSourceRegion } from '@/services/space-weather/types.js';
+import type {
+  ElectronFeedSpan,
+  ElectronFlux,
+  FeedFailureReason,
+  FlareSourceRegion,
+} from '@/services/space-weather/types.js';
 
 /**
  * The A-class decade — the lowest SWPC names, and the fallback for a reading that
@@ -138,10 +143,7 @@ function describeSourceRegion(f: {
  * the declared reason — the same retry split as the tool's `feed_unavailable` /
  * `feed_moved` contract entries.
  */
-const SOURCE_REGION_UNAVAILABLE: Record<
-  Extract<FlareRegionAttribution, { status: 'unavailable' }>['reason'],
-  string
-> = {
+const SOURCE_REGION_UNAVAILABLE: Record<FeedFailureReason, string> = {
   feed_unavailable:
     "Source-region attribution is unavailable: SWPC's edited-events feed failed or timed out, so flare events carry no sourceRegion or sourceRegionStatus. Retry in 30–60 seconds.",
   feed_moved:
@@ -176,6 +178,57 @@ function classifySScale(fluxPfu: number): number {
   if (fluxPfu >= 100) return 2;
   if (fluxPfu >= 10) return 1;
   return 0;
+}
+
+/** SWPC ALTEF3 alert threshold for GOES ≥2 MeV integral electron flux, in pfu. */
+const ELECTRON_ALERT_THRESHOLD_PFU = 1000;
+
+/** Cadence of SWPC's GOES integral electron feed, in minutes per reading. */
+const ELECTRON_CADENCE_MINUTES = 5;
+
+/** Round GOES ≥2 MeV electron flux to 1 decimal place for display without truncating peaks. */
+function roundElectronFlux(fluxPfu: number): number {
+  return Math.round(fluxPfu * 10) / 10;
+}
+
+/** Pick the smallest GOES electron feed span that covers `electronHours` in one fetch. */
+function electronSpanForHours(electronHours: number | undefined): ElectronFeedSpan {
+  if (electronHours === undefined || electronHours <= 24) return '1-day';
+  if (electronHours <= 72) return '3-day';
+  return '7-day';
+}
+
+/**
+ * Summarize GOES ≥2 MeV electron readings inside `[cutoffMs, ∞)`.
+ *
+ * Threshold crossings (`>= 1000` pfu) and peak selection evaluate raw unrounded flux so
+ * a value like `999.96` never counts as an alert crossing even though it rounds to
+ * `1000`. Duration multiplies readings above threshold by the 5-minute feed cadence
+ * without bridging upstream gaps.
+ */
+function summarizeElectronWindow(readings: readonly ElectronFlux[], cutoffMs: number) {
+  let peak: ElectronFlux | null = null;
+  let aboveCount = 0;
+  let firstAbove1000: string | null = null;
+  let lastAbove1000: string | null = null;
+
+  for (const r of readings) {
+    if (!(Date.parse(r.timeTag) >= cutoffMs)) continue;
+    if (peak === null || r.fluxPfu > peak.fluxPfu) peak = r;
+    if (r.fluxPfu >= ELECTRON_ALERT_THRESHOLD_PFU) {
+      aboveCount += 1;
+      if (firstAbove1000 === null) firstAbove1000 = r.timeTag;
+      lastAbove1000 = r.timeTag;
+    }
+  }
+
+  return {
+    maxPfu: peak === null ? null : roundElectronFlux(peak.fluxPfu),
+    maxTime: peak === null ? null : peak.timeTag,
+    minutesAbove1000: aboveCount * ELECTRON_CADENCE_MINUTES,
+    firstAbove1000,
+    lastAbove1000,
+  };
 }
 
 /** S-scale descriptor by level, 0–5. */
@@ -346,9 +399,35 @@ const ProtonSchema = z
   })
   .describe('One GOES proton flux reading.');
 
+const ElectronSchema = z
+  .object({
+    timeTag: z.string().describe('ISO 8601 UTC time.'),
+    fluxPfu: z.number().describe('≥2 MeV electron flux in pfu (1 decimal).'),
+    energy: z.string().describe('Energy channel, e.g. ">=2 MeV".'),
+    satellite: z.number().describe('GOES satellite number.'),
+    alertThresholdPfu: z.number().describe('SWPC ALTEF3 threshold in pfu (1000).'),
+  })
+  .describe('One GOES electron reading.');
+
+const ElectronWindowSchema = z
+  .object({
+    maxPfu: z.number().nullable().describe('Peak ≥2 MeV flux in pfu; null if no readings.'),
+    maxTime: z.string().nullable().describe('ISO 8601 UTC peak time; null if no readings.'),
+    minutesAbove1000: z.number().describe('Minutes ≥1000 pfu (raw flux, 5 min/reading).'),
+    firstAbove1000: z
+      .string()
+      .nullable()
+      .describe('First ISO 8601 UTC time ≥1000 pfu; null if none.'),
+    lastAbove1000: z
+      .string()
+      .nullable()
+      .describe('Last ISO 8601 UTC time ≥1000 pfu; null if none.'),
+  })
+  .describe('Electron summary over electron_hours.');
+
 export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
   title: 'Get Solar Activity',
-  description: `Solar flare and radiation storm picture: discrete flare events from the past week with peak class and R-scale level, recent GOES X-ray flux with flare-class labels (A/B/C/M/X) and class magnitude, the daily F10.7 cm solar radio flux, 3-day flare-class probabilities (C/M/X), active solar regions with per-region flare probabilities, and GOES integral proton flux at ≥10 MeV with NOAA S-scale. For operators tracking HF radio blackout (R-scale, driven by X-ray) and radiation storm risk (S-scale, driven by protons). Each active region carries the C/M/X flare counts SWPC attributed to it that UTC day, which identify the region driving current activity; set include_source_region to tag each flare event, B-class included, with the region SWPC's edited events credit it to.`,
+  description: `Solar flare, radiation storm, and energetic-particle picture: discrete flare events from the past week with peak class and R-scale level, recent GOES X-ray flux with flare-class labels (A/B/C/M/X) and class magnitude, the daily F10.7 cm solar radio flux, 3-day flare-class probabilities (C/M/X), active solar regions with per-region flare probabilities, GOES ≥10 MeV integral proton flux with NOAA S-scale, and GOES ≥2 MeV integral electron flux against the 1,000 pfu ALTEF3 charging threshold (pass electron_hours for peak and duration above 1,000 pfu). For operators tracking HF radio blackout (R-scale, driven by X-ray), radiation storm risk (S-scale, driven by protons), and satellite deep-dielectric charging (≥2 MeV electrons). Each active region carries the C/M/X flare counts SWPC attributed to it that UTC day, which identify the region driving current activity; set include_source_region to tag each flare event, B-class included, with the region SWPC's edited events credit it to.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     include_regions: z
@@ -372,6 +451,15 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
       .describe(
         `Tag each flare event with the NOAA region SWPC's edited events credit it to (default false). Adds one ~550 KB feed read; when that feed fails, the tags are omitted and a notice says why.`,
       ),
+    electron_hours: z
+      .number()
+      .int()
+      .min(1)
+      .max(168)
+      .optional()
+      .describe(
+        'Optional lookback in hours (1–168) to compute electronWindow (peak ≥2 MeV flux and minutes ≥1000 pfu). Omit to return only latestElectron from the 1-day feed.',
+      ),
   }),
   output: z.object({
     latestXray: XraySchema.nullable().describe('Newest X-ray reading with a flux; null when none.'),
@@ -385,6 +473,12 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     probabilities: z.array(ProbsSchema).describe('3-day flare probability forecast.'),
     latestProton: ProtonSchema.nullable().describe(
       'Newest ≥10 MeV proton reading with a flux; null when none.',
+    ),
+    latestElectron: ElectronSchema.nullable().describe(
+      'Newest ≥2 MeV electron reading; null when none.',
+    ),
+    electronWindow: ElectronWindowSchema.optional().describe(
+      '≥2 MeV window summary; omitted without electron_hours.',
     ),
     sScale: z
       .number()
@@ -425,7 +519,7 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     {
       reason: 'feed_moved',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403), a 501, or a redirect the client cannot follow. Fails in one attempt.',
+      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403), a 501, a redirect the client cannot follow, or a non-array GOES electron feed body. Fails in one attempt.',
       retryable: false,
       thrownBy: 'service',
       recovery:
@@ -438,25 +532,29 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
       include_regions: input.include_regions,
       flare_hours: input.flare_hours,
       include_source_region: input.include_source_region,
+      ...(input.electron_hours !== undefined ? { electron_hours: input.electron_hours } : {}),
     });
     const svc = getSpaceWeatherService();
+    const electronSpan = electronSpanForHours(input.electron_hours);
 
     // Every composed feed is required: a Promise.allSettled with per-feed nulls would
-    // make a null f107 ambiguous between "feed down" and "no data", so any feed
-    // failure fails the call with its declared reason instead. The opt-in edited-events
-    // lookup is the exception: it rejects only on caller cancellation and reports any
-    // other failure as `unavailable`, which omits the region fields and adds a notice.
-    // It runs in this Promise.all so its retry ladder overlaps the six feeds' instead
-    // of adding a second 45 s budget after them.
-    const [xray, flares, f107, probs, protons, regions, sourceRegions] = await Promise.all([
-      svc.getXrayFlux(ctx),
-      svc.getXrayFlares(ctx),
-      svc.getF107(ctx),
-      svc.getSolarProbabilities(ctx),
-      svc.getProtonFlux(ctx),
-      input.include_regions ? svc.getSolarRegions(ctx) : Promise.resolve(null),
-      input.include_source_region ? svc.getFlareSourceRegions(ctx) : Promise.resolve(null),
-    ]);
+    // make a null f107 or latestElectron ambiguous between "feed down" and "no data", so
+    // any feed failure fails the call with its declared reason instead. The opt-in
+    // edited-events lookup is the exception: it rejects only on caller cancellation and
+    // reports any other failure as `unavailable`, which omits the region fields and adds
+    // a notice. It runs in this Promise.all so its retry ladder overlaps the required
+    // feeds' instead of adding a second 45 s budget after them.
+    const [xray, flares, f107, probs, protons, electrons, regions, sourceRegions] =
+      await Promise.all([
+        svc.getXrayFlux(ctx),
+        svc.getXrayFlares(ctx),
+        svc.getF107(ctx),
+        svc.getSolarProbabilities(ctx),
+        svc.getProtonFlux(ctx),
+        svc.getElectronFlux(ctx, electronSpan),
+        input.include_regions ? svc.getSolarRegions(ctx) : Promise.resolve(null),
+        input.include_source_region ? svc.getFlareSourceRegions(ctx) : Promise.resolve(null),
+      ]);
 
     /** One X-ray reading, with the class letter and the class-with-magnitude. */
     const toXrayReading = (r: { timeTag: string; fluxWm2: number; satellite: number }) => ({
@@ -543,6 +641,24 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     const sScale = latestProton?.sScale ?? null;
     const sScaleText = sScale === null ? null : (S_SCALE_DESCRIPTORS[sScale] ?? 'Unknown');
 
+    // Latest ≥2 MeV electron reading and optional window summary from the single
+    // electron fetch above. The service returns oldest-first finite non-negative records,
+    // so the last element is the newest valid measurement.
+    const latestElectronRaw = electrons.at(-1);
+    const latestElectron = latestElectronRaw
+      ? {
+          timeTag: latestElectronRaw.timeTag,
+          fluxPfu: roundElectronFlux(latestElectronRaw.fluxPfu),
+          energy: latestElectronRaw.energy,
+          satellite: latestElectronRaw.satellite,
+          alertThresholdPfu: ELECTRON_ALERT_THRESHOLD_PFU,
+        }
+      : null;
+    const electronWindow =
+      input.electron_hours !== undefined
+        ? summarizeElectronWindow(electrons, nowMs - input.electron_hours * 3_600_000)
+        : undefined;
+
     return {
       latestXray,
       recentXray,
@@ -567,6 +683,8 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
         protonEventProbability: p.protonEventProbability,
       })),
       latestProton,
+      latestElectron,
+      ...(electronWindow !== undefined ? { electronWindow } : {}),
       sScale,
       sScaleText,
       activeRegions: (regions ?? []).map((r) => ({
@@ -642,6 +760,28 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
       lines.push(
         `**Time:** ${escapeMarkdownInline(p.timeTag)} | **Flux:** ${p.fluxPfu} pfu | **S${p.sScale}** | **Channel:** ${escapeMarkdownInline(p.energy)}`,
       );
+    }
+    lines.push('');
+    lines.push('### Electron Flux (≥2 MeV)');
+    if (result.latestElectron) {
+      const e = result.latestElectron;
+      lines.push(
+        `**Time:** ${escapeMarkdownInline(e.timeTag)} | **Flux:** ${e.fluxPfu} pfu (alert threshold ${e.alertThresholdPfu} pfu) | **Channel:** ${escapeMarkdownInline(e.energy)} | **Satellite:** GOES-${e.satellite}`,
+      );
+    } else {
+      lines.push('Unavailable (no ≥2 MeV electron reading)');
+    }
+    if (result.electronWindow) {
+      const w = result.electronWindow;
+      const peak =
+        w.maxPfu === null && w.maxTime === null
+          ? 'none (no readings in window)'
+          : `${w.maxPfu === null ? 'unavailable' : `${w.maxPfu} pfu`} at ${w.maxTime === null ? 'unavailable time' : escapeMarkdownInline(w.maxTime)}`;
+      const above =
+        w.firstAbove1000 !== null || w.lastAbove1000 !== null
+          ? `${w.minutesAbove1000} min (${w.firstAbove1000 === null ? 'unavailable' : escapeMarkdownInline(w.firstAbove1000)} to ${w.lastAbove1000 === null ? 'unavailable' : escapeMarkdownInline(w.lastAbove1000)})`
+          : `${w.minutesAbove1000} min (none ≥1000 pfu)`;
+      lines.push(`**Window Peak:** ${peak} | **≥1000 pfu:** ${above}`);
     }
     if (result.probabilities.length > 0) {
       lines.push('');

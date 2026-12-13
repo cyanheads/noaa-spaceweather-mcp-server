@@ -56,11 +56,14 @@ function assertLiteral(
 }
 
 describe('upstream text renders literally under CommonMark', () => {
-  it.each([getSolarActivity, getSolarWind])('preserves raw notice text for $name', (definition) => {
-    const render = definition.enrichmentTrailer!.notice!.render!;
-    const output = { notice: multiline };
-    assertLiteral(output, () => [{ type: 'text', text: render(multiline) }], [multiline]);
-  });
+  it.each([getSolarActivity, getSolarWind, getKpIndex, getConditions])(
+    'preserves raw notice text for $name',
+    (definition) => {
+      const render = definition.enrichmentTrailer!.notice!.render!;
+      const output = { notice: multiline };
+      assertLiteral(output, () => [{ type: 'text', text: render(multiline) }], [multiline]);
+    },
+  );
 
   it('preserves alert metadata and a multiline message containing a fence', () => {
     const output = getAlerts.output.parse({
@@ -98,6 +101,9 @@ describe('upstream text renders literally under CommonMark', () => {
       currentGScale: 1,
       auroraLatitude: 'Aurora possible',
       currentKpTimeTag: `Bin ${text}`,
+      estimatedKp: 5.33,
+      estimatedKpTimeTag: `Est ${text}`,
+      estimatedGScale: 1,
       kpUnavailableBins: [`Gap ${text}`],
       yesterday: { date: `Yesterday heading line\n${text}`, G: level, R: level, S: level },
       today: { G: level, R: level, S: level },
@@ -113,6 +119,7 @@ describe('upstream text renders literally under CommonMark', () => {
     assertLiteral(output, () => getConditions.format!(output), [
       `Observed heading line\n${text}`,
       `Bin ${text}`,
+      `Est ${text}`,
       `Gap ${text}`,
       `Yesterday heading line\n${text}`,
       `Scale ${text}`,
@@ -123,7 +130,16 @@ describe('upstream text renders literally under CommonMark', () => {
 
   it('preserves Kp forecast labels supplied by the feed', () => {
     const output = getKpIndex.output.parse({
-      observed: [],
+      observed: [
+        {
+          timeTag: `Obs ${text}`,
+          kp: 5,
+          gScale: 1,
+          gLabel: 'G1',
+          auroraLatitude: 'Aurora possible',
+          source: 'noaa-planetary-k-index',
+        },
+      ],
       forecast: [
         {
           timeTag: '2026-10-25T00:00:00Z',
@@ -138,16 +154,35 @@ describe('upstream text renders literally under CommonMark', () => {
       currentGScale: 1,
       auroraLatitude: 'Aurora possible',
       currentKpTimeTag: `Bin ${text}`,
+      estimatedKp: 5.33,
+      estimatedKpTimeTag: `Est ${text}`,
+      estimatedGScale: 1,
       kpUnavailableBins: [`Gap ${text}`],
       forecastUnavailableBins: [`Forecast gap ${text}`],
-      observedCount: 0,
+      observedCount: 1,
+      outlook: {
+        issued: `Issued ${text}`,
+        days: [
+          {
+            date: `Date ${text}`,
+            largestKp: 5,
+            gScale: 1,
+            apIndex: 20,
+            f107Sfu: 120,
+          },
+        ],
+      },
     });
     assertLiteral(output, () => getKpIndex.format!(output), [
+      `Obs ${text}`,
       `Observed ${text}`,
       `Scale ${text}`,
       `Bin ${text}`,
+      `Est ${text}`,
       `Gap ${text}`,
       `Forecast gap ${text}`,
+      `Issued ${text}`,
+      `Date ${text}`,
     ]);
   });
 
@@ -191,6 +226,20 @@ describe('upstream text renders literally under CommonMark', () => {
       },
       probabilities: [],
       latestProton: { timeTag: text, fluxPfu: 10, sScale: 1, energy: `Energy ${text}` },
+      latestElectron: {
+        timeTag: `ElectronTime ${text}`,
+        fluxPfu: 1212.1,
+        energy: `Electron ${text}`,
+        satellite: 19,
+        alertThresholdPfu: 1000,
+      },
+      electronWindow: {
+        maxPfu: 4681.1,
+        maxTime: `MaxTime ${text}`,
+        minutesAbove1000: 15,
+        firstAbove1000: `FirstAbove ${text}`,
+        lastAbove1000: `LastAbove ${text}`,
+      },
       sScale: 1,
       sScaleText: 'S1 minor radiation storm',
       activeRegions: [
@@ -219,6 +268,11 @@ describe('upstream text renders literally under CommonMark', () => {
       `Peak ${text}`,
       `Report ${text}`,
       `Energy ${text}`,
+      `ElectronTime ${text}`,
+      `Electron ${text}`,
+      `MaxTime ${text}`,
+      `FirstAbove ${text}`,
+      `LastAbove ${text}`,
       `Location ${text}`,
     ]);
   });

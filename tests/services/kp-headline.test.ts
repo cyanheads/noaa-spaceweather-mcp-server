@@ -5,13 +5,25 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { kpHeadline } from '@/services/space-weather/kp-headline.js';
+import {
+  formatEstimatedKpLine,
+  kpEstimated1mFields,
+  kpHeadline,
+} from '@/services/space-weather/kp-headline.js';
 import type { KpObservation } from '@/services/space-weather/types.js';
 
 const QUIET = 'No significant aurora expected at mid-latitudes';
 
 function measured(timeTag: string, kp: number, gScale = 0, auroraLatitude = QUIET): KpObservation {
-  return { timeTag, kp, gScale, auroraLatitude, aRunning: null, stationCount: 8 };
+  return {
+    timeTag,
+    kp,
+    gScale,
+    auroraLatitude,
+    aRunning: null,
+    stationCount: 8,
+    source: 'noaa-planetary-k-index',
+  };
 }
 
 function gap(timeTag: string): KpObservation {
@@ -22,6 +34,7 @@ function gap(timeTag: string): KpObservation {
     auroraLatitude: null,
     aRunning: null,
     stationCount: null,
+    source: 'noaa-planetary-k-index',
   };
 }
 
@@ -86,5 +99,59 @@ describe('kpHeadline', () => {
         kpUnavailableBins: [],
       },
     });
+  });
+});
+
+describe('kpEstimated1mFields & formatEstimatedKpLine (#66)', () => {
+  it('projects an available reading including quiet Kp 0 with no notice', () => {
+    const { fields, notice } = kpEstimated1mFields({
+      status: 'available',
+      observation: { timeTag: '2026-12-13T17:17:00Z', estimatedKp: 0, gScale: 0 },
+    });
+
+    expect(fields).toEqual({
+      estimatedKp: 0,
+      estimatedKpTimeTag: '2026-12-13T17:17:00Z',
+      estimatedGScale: 0,
+    });
+    expect(notice).toBeNull();
+    expect(formatEstimatedKpLine(fields)).toBe(
+      '**1-min Estimated Kp (provisional):** 0 (G0), at 2026-12-13T17:17:00Z',
+    );
+  });
+
+  it('projects an empty feed as all-null fields with an empty-feed notice', () => {
+    const { fields, notice } = kpEstimated1mFields({ status: 'empty' });
+
+    expect(fields).toEqual({
+      estimatedKp: null,
+      estimatedKpTimeTag: null,
+      estimatedGScale: null,
+    });
+    expect(notice).toContain('no usable readings');
+    expect(formatEstimatedKpLine(fields)).toBe('**1-min Estimated Kp (provisional):** unavailable');
+  });
+
+  it('splits unavailable notices on retryability (feed_unavailable vs feed_moved)', () => {
+    const transient = kpEstimated1mFields({ status: 'unavailable', reason: 'feed_unavailable' });
+    const permanent = kpEstimated1mFields({ status: 'unavailable', reason: 'feed_moved' });
+
+    expect(transient.fields).toEqual({
+      estimatedKp: null,
+      estimatedKpTimeTag: null,
+      estimatedGScale: null,
+    });
+    expect(transient.notice).toContain('Retry in 30–60 seconds');
+    expect(permanent.notice).toContain('Retrying will not help');
+  });
+
+  it('escapes Markdown special characters in estimatedKpTimeTag', () => {
+    const line = formatEstimatedKpLine({
+      estimatedKp: 4.67,
+      estimatedGScale: 1,
+      estimatedKpTimeTag: '2026-12-13 [bad](https://example.com)',
+    });
+    expect(line).toContain('4.67 (G1)');
+    expect(line).not.toContain('[bad](https://example.com)');
   });
 });

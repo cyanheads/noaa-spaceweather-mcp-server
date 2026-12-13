@@ -351,6 +351,24 @@ exports[`tool output schemas > noaa_spaceweather_get_conditions keeps its advert
         },
       ],
     },
+    "estimatedGScale": {
+      "type": [
+        "number",
+        "null",
+      ],
+    },
+    "estimatedKp": {
+      "type": [
+        "number",
+        "null",
+      ],
+    },
+    "estimatedKpTimeTag": {
+      "type": [
+        "string",
+        "null",
+      ],
+    },
     "forecast": {
       "items": {
         "additionalProperties": false,
@@ -482,6 +500,9 @@ exports[`tool output schemas > noaa_spaceweather_get_conditions keeps its advert
         "type": "string",
       },
       "type": "array",
+    },
+    "notice": {
+      "type": "string",
     },
     "observedAt": {
       "type": "string",
@@ -703,6 +724,9 @@ exports[`tool output schemas > noaa_spaceweather_get_conditions keeps its advert
     "currentGScale",
     "auroraLatitude",
     "currentKpTimeTag",
+    "estimatedKp",
+    "estimatedKpTimeTag",
+    "estimatedGScale",
     "kpUnavailableBins",
     "yesterday",
     "today",
@@ -738,6 +762,24 @@ exports[`tool output schemas > noaa_spaceweather_get_kp_index keeps its advertis
       ],
     },
     "currentKpTimeTag": {
+      "type": [
+        "string",
+        "null",
+      ],
+    },
+    "estimatedGScale": {
+      "type": [
+        "number",
+        "null",
+      ],
+    },
+    "estimatedKp": {
+      "type": [
+        "number",
+        "null",
+      ],
+    },
+    "estimatedKpTimeTag": {
       "type": [
         "string",
         "null",
@@ -793,6 +835,9 @@ exports[`tool output schemas > noaa_spaceweather_get_kp_index keeps its advertis
       },
       "type": "array",
     },
+    "notice": {
+      "type": "string",
+    },
     "observed": {
       "items": {
         "additionalProperties": false,
@@ -809,6 +854,13 @@ exports[`tool output schemas > noaa_spaceweather_get_kp_index keeps its advertis
           "kp": {
             "type": "number",
           },
+          "source": {
+            "enum": [
+              "noaa-planetary-k-index",
+              "daily-geomagnetic-indices",
+            ],
+            "type": "string",
+          },
           "timeTag": {
             "type": "string",
           },
@@ -819,6 +871,7 @@ exports[`tool output schemas > noaa_spaceweather_get_kp_index keeps its advertis
           "gScale",
           "gLabel",
           "auroraLatitude",
+          "source",
         ],
         "type": "object",
       },
@@ -826,6 +879,60 @@ exports[`tool output schemas > noaa_spaceweather_get_kp_index keeps its advertis
     },
     "observedCount": {
       "type": "number",
+    },
+    "outlook": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "days": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "apIndex": {
+                    "type": "number",
+                  },
+                  "date": {
+                    "type": "string",
+                  },
+                  "f107Sfu": {
+                    "type": "number",
+                  },
+                  "gScale": {
+                    "type": "number",
+                  },
+                  "largestKp": {
+                    "type": "number",
+                  },
+                },
+                "required": [
+                  "date",
+                  "largestKp",
+                  "gScale",
+                  "apIndex",
+                  "f107Sfu",
+                ],
+                "type": "object",
+              },
+              "type": "array",
+            },
+            "issued": {
+              "type": [
+                "string",
+                "null",
+              ],
+            },
+          },
+          "required": [
+            "issued",
+            "days",
+          ],
+          "type": "object",
+        },
+        {
+          "type": "null",
+        },
+      ],
     },
   },
   "required": [
@@ -835,9 +942,13 @@ exports[`tool output schemas > noaa_spaceweather_get_kp_index keeps its advertis
     "currentGScale",
     "auroraLatitude",
     "currentKpTimeTag",
+    "estimatedKp",
+    "estimatedKpTimeTag",
+    "estimatedGScale",
     "kpUnavailableBins",
     "forecastUnavailableBins",
     "observedCount",
+    "outlook",
   ],
   "type": "object",
 }
@@ -938,6 +1049,46 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_activity keeps its ad
       },
       "type": "array",
     },
+    "electronWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "firstAbove1000": {
+          "type": [
+            "string",
+            "null",
+          ],
+        },
+        "lastAbove1000": {
+          "type": [
+            "string",
+            "null",
+          ],
+        },
+        "maxPfu": {
+          "type": [
+            "number",
+            "null",
+          ],
+        },
+        "maxTime": {
+          "type": [
+            "string",
+            "null",
+          ],
+        },
+        "minutesAbove1000": {
+          "type": "number",
+        },
+      },
+      "required": [
+        "maxPfu",
+        "maxTime",
+        "minutesAbove1000",
+        "firstAbove1000",
+        "lastAbove1000",
+      ],
+      "type": "object",
+    },
     "f107": {
       "anyOf": [
         {
@@ -974,6 +1125,41 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_activity keeps its ad
     },
     "fetchedAt": {
       "type": "string",
+    },
+    "latestElectron": {
+      "anyOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "alertThresholdPfu": {
+              "type": "number",
+            },
+            "energy": {
+              "type": "string",
+            },
+            "fluxPfu": {
+              "type": "number",
+            },
+            "satellite": {
+              "type": "number",
+            },
+            "timeTag": {
+              "type": "string",
+            },
+          },
+          "required": [
+            "timeTag",
+            "fluxPfu",
+            "energy",
+            "satellite",
+            "alertThresholdPfu",
+          ],
+          "type": "object",
+        },
+        {
+          "type": "null",
+        },
+      ],
     },
     "latestProton": {
       "anyOf": [
@@ -1259,6 +1445,7 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_activity keeps its ad
     "f107",
     "probabilities",
     "latestProton",
+    "latestElectron",
     "sScale",
     "sScaleText",
     "activeRegions",

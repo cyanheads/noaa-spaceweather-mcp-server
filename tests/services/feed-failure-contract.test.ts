@@ -41,12 +41,35 @@ const BASE_URL = 'https://services.swpc.noaa.gov';
 const SCALES_PATH = '/products/noaa-scales.json';
 const DISCUSSION_PATH = '/text/discussion.txt';
 const KP_OBSERVED_PATH = '/products/noaa-planetary-k-index.json';
+const KP_ESTIMATED_1M_PATH = '/json/planetary_k_index_1m.json';
+const KP_OUTLOOK_PATH = '/text/27-day-outlook.txt';
+const KP_DAILY_PATH = '/text/daily-geomagnetic-indices.txt';
 const AURORA_PATH = '/json/ovation_aurora_latest.json';
 const WIND_PATH = '/json/rtsw/rtsw_wind_1m.json';
 const XRAY_PATH = '/json/goes/primary/xrays-6-hour.json';
 const FLARES_PATH = '/json/goes/primary/xray-flares-7-day.json';
 const F107_PATH = '/json/f107_cm_flux.json';
+const ELECTRONS_1D_PATH = '/json/goes/primary/integral-electrons-1-day.json';
+const ELECTRONS_3D_PATH = '/json/goes/primary/integral-electrons-3-day.json';
+const ELECTRONS_7D_PATH = '/json/goes/primary/integral-electrons-7-day.json';
 const ALERTS_PATH = '/products/alerts.json';
+
+const SWPC_OUTLOOK_27D = [
+  ':Product: 27-day Space Weather Outlook Table 27DO.txt',
+  ':Issued: 2026 Dec 07 0344 UTC',
+  '#   UTC      Radio Flux   Planetary   Largest',
+  '#  Date       10.7 cm      A Index    Kp Index',
+  '2026 Dec 31     120          10          3',
+  '2027 Jan 01     115           8          3',
+].join('\n');
+
+const SWPC_DAILY_INDICES = [
+  ':Product: Daily Geomagnetic Data          DGD.txt',
+  ':Issued: 1530 UT 17 Sep 2026',
+  '#  Date        A     K-indices        A     K-indices        A     K-indices',
+  '2026 09 01     5  2 2 1 0 3 1 1 1    10  2 2 2 1 4 3 2 1     7   3.00  2.67  1.33  0.67  2.00  1.67  1.67  1.33',
+  '2026 09 17    -1  0 0 0 0 0-1-1-1    -1  0 0 0 0 0-1-1-1     2   2.00  0.33  0.00  0.00  0.00 -1.00 -1.00 -1.00',
+].join('\n');
 
 /**
  * A minimal valid body per feed path, so a case can fail exactly one feed and every
@@ -70,6 +93,11 @@ const FEED_BODIES: Record<string, unknown> = {
   },
   [DISCUSSION_PATH]: SWPC_DISCUSSION,
   [KP_OBSERVED_PATH]: [{ time_tag: '2026-09-17T00:00:00', Kp: 2, a_running: 5, station_count: 8 }],
+  [KP_ESTIMATED_1M_PATH]: [
+    { time_tag: '2026-09-17T11:57:00', kp_index: 2, estimated_kp: 2.0, kp: '2Z' },
+  ],
+  [KP_OUTLOOK_PATH]: SWPC_OUTLOOK_27D,
+  [KP_DAILY_PATH]: SWPC_DAILY_INDICES,
   '/products/noaa-planetary-k-index-forecast.json': [
     { time_tag: '2026-09-17T03:00:00', kp: 2, observed: 'predicted', noaa_scale: null },
   ],
@@ -86,6 +114,9 @@ const FEED_BODIES: Record<string, unknown> = {
   [F107_PATH]: [],
   '/json/solar_probabilities.json': [],
   '/json/goes/primary/integral-protons-plot-3-day.json': [],
+  [ELECTRONS_1D_PATH]: [],
+  [ELECTRONS_3D_PATH]: [],
+  [ELECTRONS_7D_PATH]: [],
   '/json/solar_regions.json': [],
   [ALERTS_PATH]: [],
 };
@@ -185,6 +216,11 @@ function errorOf(result: ToolResult): ToolErrorEnvelope {
 /** The `content[]` surface format()-only clients read. */
 function textOf(result: ToolResult): string {
   return (result.content?.[0] as { text?: string } | undefined)?.text ?? '';
+}
+
+/** Every `content[]` text block joined — format()'s block and the enrichment trailer's. */
+function allTextOf(result: ToolResult): string {
+  return (result.content ?? []).map((block) => (block as { text?: string }).text ?? '').join('\n');
 }
 
 /** The recovery string a definition declares for `reason` — the contract, not a copy. */
@@ -835,6 +871,104 @@ describe('the solar-activity flare and F10.7 feeds ride the feed-failure contrac
     expect(attemptsFor(FLARES_PATH)).toBe(1);
     expect(attemptsFor(F107_PATH)).toBe(1);
     expect(attemptsFor(XRAY_PATH)).toBe(1);
+    expect(attemptsFor(ELECTRONS_1D_PATH)).toBe(1);
+    expect(attemptsFor(ELECTRONS_3D_PATH)).toBe(0);
+    expect(attemptsFor(ELECTRONS_7D_PATH)).toBe(0);
+    expect(fetchCalls).toHaveLength(7);
+  });
+});
+
+describe('the solar-activity electron feeds ride the feed-failure contract (#68)', () => {
+  const ELECTRON_CASES: {
+    label: string;
+    args: Record<string, unknown>;
+    path: string;
+  }[] = [
+    { label: 'default 1-day electron feed', args: {}, path: ELECTRONS_1D_PATH },
+    {
+      label: '3-day electron feed (electron_hours=48)',
+      args: { electron_hours: 48 },
+      path: ELECTRONS_3D_PATH,
+    },
+    {
+      label: '7-day electron feed (electron_hours=168)',
+      args: { electron_hours: 168 },
+      path: ELECTRONS_7D_PATH,
+    },
+  ];
+
+  it.each(ELECTRON_CASES)(
+    '$label produces feed_moved on a permanent 4xx, in one attempt',
+    async ({ args, path }) => {
+      const result = await callWithFailure(
+        getSolarActivity,
+        args,
+        path,
+        httpStatus(404, 'Not Found'),
+      );
+      const error = errorOf(result);
+      const hint = declaredRecovery(getSolarActivity, 'feed_moved');
+
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data?.reason).toBe('feed_moved');
+      expect(error.data?.retryable).toBe(false);
+      expect(error.data?.recovery).toEqual({ hint });
+      expect(textOf(result)).toContain(`Recovery: ${hint}`);
+      expect(error.data?.path).toBe(path);
+      expect(attemptsFor(path)).toBe(1);
+    },
+  );
+
+  it.each(ELECTRON_CASES)(
+    '$label produces feed_unavailable after the full retry budget',
+    async ({ args, path }) => {
+      const result = await callWithFailure(
+        getSolarActivity,
+        args,
+        path,
+        httpStatus(503, 'Service Unavailable'),
+      );
+      const error = errorOf(result);
+      const hint = declaredRecovery(getSolarActivity, 'feed_unavailable');
+
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data?.reason).toBe('feed_unavailable');
+      expect(error.data?.recovery).toEqual({ hint });
+      expect(textOf(result)).toContain(`Recovery: ${hint}`);
+      expect(error.data?.path).toBe(path);
+      expect(error.data?.retryAttempts).toBe(4);
+      expect(attemptsFor(path)).toBe(4);
+    },
+  );
+
+  it('fetches only the 7-day electron feed (7 total requests) when electron_hours=168', async () => {
+    installFetch('__none__', httpStatus(500));
+    const result = await runToolContract(getSolarActivity, { electron_hours: 168 });
+
+    expect(result.isError).toBeFalsy();
+    expect(attemptsFor(ELECTRONS_7D_PATH)).toBe(1);
+    expect(attemptsFor(ELECTRONS_1D_PATH)).toBe(0);
+    expect(attemptsFor(ELECTRONS_3D_PATH)).toBe(0);
+    expect(fetchCalls).toHaveLength(7);
+  });
+
+  it('produces feed_moved in one attempt on a non-array 200 electron JSON body', async () => {
+    const result = await callWithFailure(
+      getSolarActivity,
+      {},
+      ELECTRONS_1D_PATH,
+      body200('{"error":"maintenance"}'),
+    );
+    const error = errorOf(result);
+    const hint = declaredRecovery(getSolarActivity, 'feed_moved');
+
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data?.reason).toBe('feed_moved');
+    expect(error.data?.retryable).toBe(false);
+    expect(error.data?.recovery).toEqual({ hint });
+    expect(textOf(result)).toContain(`Recovery: ${hint}`);
+    expect(error.data?.path).toBe(ELECTRONS_1D_PATH);
+    expect(attemptsFor(ELECTRONS_1D_PATH)).toBe(1);
   });
 });
 
@@ -1401,13 +1535,6 @@ describe('the edited-events side lookup never sinks or stalls the solar-activity
     return result.structuredContent as Answer;
   }
 
-  /** Every `content[]` text block joined — format()'s block and the enrichment trailer's. */
-  function allTextOf(result: ToolResult): string {
-    return (result.content ?? [])
-      .map((block) => (block as { text?: string }).text ?? '')
-      .join('\n');
-  }
-
   /** Run the call to completion on the fake clock, timing it from start to settle. */
   async function timedCall(): Promise<{ elapsedMs: number; result: ToolResult }> {
     const startedAt = Date.now();
@@ -1568,5 +1695,235 @@ describe('the edited-events side lookup never sinks or stalls the solar-activity
 
     expect(error.code).toBe(JsonRpcErrorCode.RequestCancelled);
     expect(error.data?.reason).toBeUndefined();
+  });
+});
+
+describe('Kp feeds wire contract: request counts, maxRetries: 0 best-effort degradation, and 27-day outlook (#66, #67, #69)', () => {
+  const SINGLE_ATTEMPT_TIMEOUT_MS = 15_000;
+
+  beforeEach(() => {
+    vi.setSystemTime(new Date('2026-09-17T12:00:00Z'));
+  });
+
+  it('matches exact upstream request counts across default, opt-in outlook, and extended window combinations', async () => {
+    installFetch('__none__', httpStatus(500));
+    await runToolContract(getKpIndex, {});
+    expect(fetchCalls).toHaveLength(3);
+    expect(attemptsFor(KP_OUTLOOK_PATH)).toBe(0);
+    expect(attemptsFor(KP_DAILY_PATH)).toBe(0);
+
+    installFetch('__none__', httpStatus(500));
+    await runToolContract(getKpIndex, { window_days: 7 });
+    expect(fetchCalls).toHaveLength(3);
+    expect(attemptsFor(KP_DAILY_PATH)).toBe(0);
+
+    installFetch('__none__', httpStatus(500));
+    await runToolContract(getKpIndex, { include_outlook: true });
+    expect(fetchCalls).toHaveLength(4);
+    expect(attemptsFor(KP_OUTLOOK_PATH)).toBe(1);
+    expect(attemptsFor(KP_DAILY_PATH)).toBe(0);
+
+    installFetch('__none__', httpStatus(500));
+    await runToolContract(getKpIndex, { window_days: 30 });
+    expect(fetchCalls).toHaveLength(4);
+    expect(attemptsFor(KP_OUTLOOK_PATH)).toBe(0);
+    expect(attemptsFor(KP_DAILY_PATH)).toBe(1);
+
+    installFetch('__none__', httpStatus(500));
+    await runToolContract(getKpIndex, { window_days: 30, include_outlook: true });
+    expect(fetchCalls).toHaveLength(5);
+    expect(attemptsFor(KP_OUTLOOK_PATH)).toBe(1);
+    expect(attemptsFor(KP_DAILY_PATH)).toBe(1);
+
+    installFetch('__none__', httpStatus(500));
+    await runToolContract(getConditions, {});
+    expect(fetchCalls).toHaveLength(3);
+    expect(attemptsFor(KP_ESTIMATED_1M_PATH)).toBe(1);
+    expect(attemptsFor(DISCUSSION_PATH)).toBe(0);
+  });
+
+  it.each([
+    { tool: getKpIndex, name: 'get_kp_index' },
+    { tool: getConditions, name: 'get_conditions' },
+  ])(
+    '$name degrades 1-minute Kp in 1 attempt on 503, 404, shape break, and 15 s hang (#66)',
+    async ({ tool }) => {
+      // 503 -> 1 attempt (maxRetries: 0), retryable notice
+      installFetch(KP_ESTIMATED_1M_PATH, httpStatus(503, 'Service Unavailable'));
+      const res503 = await runToolContract(tool, {});
+      expect(res503.isError).toBeFalsy();
+      expect((res503.structuredContent as { estimatedKp?: unknown }).estimatedKp).toBeNull();
+      expect((res503.structuredContent as { notice?: string }).notice).toContain(
+        'Retry in 30–60 seconds',
+      );
+      expect(allTextOf(res503)).toContain('Retry in 30–60 seconds');
+      expect(attemptsFor(KP_ESTIMATED_1M_PATH)).toBe(1);
+
+      // 404 -> 1 attempt, non-retryable notice
+      installFetch(KP_ESTIMATED_1M_PATH, httpStatus(404, 'Not Found'));
+      const res404 = await runToolContract(tool, {});
+      expect(res404.isError).toBeFalsy();
+      expect((res404.structuredContent as { notice?: string }).notice).toContain(
+        'Retrying will not help',
+      );
+      expect(attemptsFor(KP_ESTIMATED_1M_PATH)).toBe(1);
+
+      // Non-array shape break -> 1 attempt, feed_moved notice
+      installFetch(KP_ESTIMATED_1M_PATH, body200('{"wrong":true}'));
+      const resShape = await runToolContract(tool, {});
+      expect(resShape.isError).toBeFalsy();
+      expect((resShape.structuredContent as { notice?: string }).notice).toContain(
+        'Retrying will not help',
+      );
+      expect(attemptsFor(KP_ESTIMATED_1M_PATH)).toBe(1);
+
+      // Hung request -> settles at FETCH_TIMEOUT_MS (15 s), 1 attempt, signal aborted
+      const signals: AbortSignal[] = [];
+      installFetch(KP_ESTIMATED_1M_PATH, (init) => {
+        if (init?.signal) signals.push(init.signal);
+        return noAnswer()(init);
+      });
+      const startedAt = Date.now();
+      let settledAt = Number.NaN;
+      const pending = runToolContract(tool, {}).then((r) => {
+        settledAt = Date.now();
+        return r;
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      const resHang = await pending;
+      expect(resHang.isError).toBeFalsy();
+      expect(settledAt - startedAt).toBeLessThanOrEqual(SINGLE_ATTEMPT_TIMEOUT_MS + 50);
+      expect(attemptsFor(KP_ESTIMATED_1M_PATH)).toBe(1);
+      expect(signals).toHaveLength(1);
+      expect(signals[0]!.aborted).toBe(true);
+    },
+  );
+
+  it('reaches the wire as RequestCancelled when caller aborts during a hung 1-min Kp request (#66)', async () => {
+    installFetch(KP_ESTIMATED_1M_PATH, noAnswer());
+    const controller = new AbortController();
+    const pending = runToolContract(getConditions, {}, { context: { signal: controller.signal } });
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const error = errorOf(await pending);
+
+    expect(error.code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(error.data?.reason).toBeUndefined();
+  });
+
+  it('applies full retry contract and 1-attempt shape break to opt-in 27-day outlook (#67)', async () => {
+    const res503 = await callWithFailure(
+      getKpIndex,
+      { include_outlook: true },
+      KP_OUTLOOK_PATH,
+      httpStatus(503, 'Service Unavailable'),
+    );
+    expect(errorOf(res503).data?.reason).toBe('feed_unavailable');
+    expect(attemptsFor(KP_OUTLOOK_PATH)).toBe(4);
+
+    const res404 = await callWithFailure(
+      getKpIndex,
+      { include_outlook: true },
+      KP_OUTLOOK_PATH,
+      httpStatus(404, 'Not Found'),
+    );
+    expect(errorOf(res404).data?.reason).toBe('feed_moved');
+    expect(attemptsFor(KP_OUTLOOK_PATH)).toBe(1);
+
+    const resShape = await callWithFailure(
+      getKpIndex,
+      { include_outlook: true },
+      KP_OUTLOOK_PATH,
+      body200(':Product: 27DO\n:Issued: 2026 Dec 07 0344 UTC\n# no rows\n', {
+        'content-type': 'text/plain',
+      }),
+    );
+    expect(errorOf(resShape).data?.reason).toBe('feed_moved');
+    expect(errorOf(resShape).data?.retryable).toBe(false);
+    expect(attemptsFor(KP_OUTLOOK_PATH)).toBe(1);
+  });
+
+  it('degrades daily indices in 1 attempt on 503, 404, 0-row body, and hang, and composes notices with #66 (#69)', async () => {
+    // 503 -> 1 attempt, keeps JSON bins + missing-range retryable notice
+    installFetch(KP_DAILY_PATH, httpStatus(503, 'Service Unavailable'));
+    const res503 = await runToolContract(getKpIndex, { window_days: 30 });
+    expect(res503.isError).toBeFalsy();
+    expect((res503.structuredContent as { observed: unknown[] }).observed).toHaveLength(1);
+    expect((res503.structuredContent as { notice?: string }).notice).toContain(
+      '2026-08-18 to 2026-09-17 UTC',
+    );
+    expect((res503.structuredContent as { notice?: string }).notice).toContain(
+      'Retry in 30–60 seconds',
+    );
+    expect(attemptsFor(KP_DAILY_PATH)).toBe(1);
+
+    // 0-row shape break -> 1 attempt, non-retryable notice
+    installFetch(KP_DAILY_PATH, body200(':Product: DGD\n# empty\n'));
+    const resShape = await runToolContract(getKpIndex, { window_days: 30 });
+    expect(resShape.isError).toBeFalsy();
+    expect((resShape.structuredContent as { notice?: string }).notice).toContain(
+      'Retrying will not help',
+    );
+    expect(attemptsFor(KP_DAILY_PATH)).toBe(1);
+
+    // Both 1-min (503) and daily (404) failing together compose into ONE notice on both surfaces
+    installFetch(KP_DAILY_PATH, httpStatus(404, 'Not Found'));
+    const routed = globalThis.fetch;
+    globalThis.fetch = ((input: Parameters<typeof globalThis.fetch>[0], init?: RequestInit) => {
+      if (swpcPath(String(input)) === KP_ESTIMATED_1M_PATH) {
+        fetchCalls.push(String(input));
+        return httpStatus(503, 'Service Unavailable')(init);
+      }
+      return routed(input, init);
+    }) as typeof globalThis.fetch;
+
+    const resBoth = await runToolContract(getKpIndex, { window_days: 30 });
+    expect(resBoth.isError).toBeFalsy();
+    const combinedNotice = (resBoth.structuredContent as { notice?: string }).notice ?? '';
+    expect(combinedNotice).toContain('Provisional 1-minute estimated Kp is unavailable');
+    expect(combinedNotice).toContain('Extended Kp history (2026-08-18 to 2026-09-17 UTC)');
+    expect(allTextOf(resBoth)).toContain('Provisional 1-minute estimated Kp is unavailable');
+    expect(allTextOf(resBoth)).toContain('Extended Kp history');
+    expect(attemptsFor(KP_ESTIMATED_1M_PATH)).toBe(1);
+    expect(attemptsFor(KP_DAILY_PATH)).toBe(1);
+
+    // Hung request -> settles at FETCH_TIMEOUT_MS (15 s), 1 attempt, signal aborted
+    const signals: AbortSignal[] = [];
+    installFetch(KP_DAILY_PATH, (init) => {
+      if (init?.signal) signals.push(init.signal);
+      return noAnswer()(init);
+    });
+    const startedAt = Date.now();
+    let settledAt = Number.NaN;
+    const pendingHang = runToolContract(getKpIndex, { window_days: 30 }).then((r) => {
+      settledAt = Date.now();
+      return r;
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    const resHang = await pendingHang;
+    expect(resHang.isError).toBeFalsy();
+    expect((resHang.structuredContent as { observed: unknown[] }).observed).toHaveLength(1);
+    expect((resHang.structuredContent as { notice?: string }).notice).toContain(
+      'Retry in 30–60 seconds',
+    );
+    expect(settledAt - startedAt).toBeLessThanOrEqual(SINGLE_ATTEMPT_TIMEOUT_MS + 50);
+    expect(attemptsFor(KP_DAILY_PATH)).toBe(1);
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(true);
+
+    // Caller abort during hung daily indices -> RequestCancelled
+    installFetch(KP_DAILY_PATH, noAnswer());
+    const controller = new AbortController();
+    const pending = runToolContract(
+      getKpIndex,
+      { window_days: 30 },
+      { context: { signal: controller.signal } },
+    );
+    await vi.advanceTimersByTimeAsync(5_000);
+    controller.abort();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(errorOf(await pending).code).toBe(JsonRpcErrorCode.RequestCancelled);
   });
 });

@@ -6,7 +6,12 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
-import { kpHeadline, timeTagList } from '@/services/space-weather/kp-headline.js';
+import {
+  formatEstimatedKpLine,
+  kpEstimated1mFields,
+  kpHeadline,
+  timeTagList,
+} from '@/services/space-weather/kp-headline.js';
 import { getSpaceWeatherService } from '@/services/space-weather/space-weather-service.js';
 import type { NoaaScaleEntry, NoaaScalesPeriod } from '@/services/space-weather/types.js';
 
@@ -189,7 +194,7 @@ function stormPhrase(entry: NoaaScaleEntry, phenomenon: string): string | null {
 export const getConditions = tool('noaa_spaceweather_get_conditions', {
   title: 'Get Space Weather Conditions',
   description:
-    'NOAA R/S/G storm-scale snapshot: latest observations, rolling 24-hour observed maxima, and the 3-day forecast. Includes latest Kp, its G-scale equivalent, aurora-visibility latitude, and a plain-language summary. Request the optional SWPC Forecast Discussion for context. For details, use noaa_spaceweather_get_solar_wind, noaa_spaceweather_get_aurora_forecast, or noaa_spaceweather_get_alerts.',
+    'NOAA R/S/G storm-scale snapshot: latest observations, rolling 24-hour observed maxima, and the 3-day forecast. Includes latest 3-hour Kp, provisional 1-minute estimated Kp, G-scale equivalent, aurora-visibility latitude, and a plain-language summary. Request the optional SWPC Forecast Discussion for context. For details, use noaa_spaceweather_get_solar_wind, noaa_spaceweather_get_aurora_forecast, or noaa_spaceweather_get_alerts.',
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     include_discussion: z
@@ -218,6 +223,20 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
       .string()
       .nullable()
       .describe('Start (ISO 8601 UTC) of the 3-hour bin currentKp is from.'),
+    estimatedKp: z
+      .number()
+      .nullable()
+      .describe(
+        'Provisional 1-min Kp (0–9); official is 3-hour currentKp, distinct from forecast "estimated" 3-hour projection; null when unavailable.',
+      ),
+    estimatedKpTimeTag: z
+      .string()
+      .nullable()
+      .describe('ISO 8601 UTC time of estimatedKp; null with estimatedKp.'),
+    estimatedGScale: z
+      .number()
+      .nullable()
+      .describe('G level (0–5) for estimatedKp; null with estimatedKp.'),
     kpUnavailableBins: z
       .array(z.string())
       .describe('Observed time tags with no Kp value, oldest first.'),
@@ -248,6 +267,17 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
     ),
   }),
 
+  enrichment: {
+    notice: z
+      .string()
+      .optional()
+      .describe('Set when the provisional 1-min Kp feed is unavailable or empty.'),
+  },
+
+  enrichmentTrailer: {
+    notice: { render: (value: string) => `> ${escapeMarkdownInline(value)}` },
+  },
+
   errors: [
     {
       reason: 'feed_unavailable',
@@ -273,14 +303,17 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
     });
     const svc = getSpaceWeatherService();
 
-    const [scales, kpObs, discussion] = await Promise.all([
+    const [scales, kpObs, estimated1m, discussion] = await Promise.all([
       svc.getNoaaScales(ctx),
       svc.getKpObserved(ctx),
+      svc.getKpEstimated1m(ctx),
       input.include_discussion ? svc.getForecastDiscussion(ctx) : null,
     ]);
 
     // The whole observed feed is in scope: its latest bin with a value, and every gap.
     const { headline } = kpHeadline(kpObs);
+    const { fields: estimatedFields, notice: estimatedNotice } = kpEstimated1mFields(estimated1m);
+    if (estimatedNotice) ctx.enrich.notice(estimatedNotice);
 
     const today = scales.today;
 
@@ -319,6 +352,7 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
     return {
       observedAt: today.observedAt,
       ...headline,
+      ...estimatedFields,
       yesterday: observedMaxima(scales.yesterday),
       today: {
         G: scaleOrUnissued(today.G),
@@ -376,6 +410,7 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
     lines.push(
       `${kpCells.join(' | ')}${result.auroraLatitude === null ? '' : ` — ${escapeMarkdownInline(result.auroraLatitude)}`}`,
     );
+    lines.push(formatEstimatedKpLine(result));
     if (result.kpUnavailableBins.length > 0) {
       lines.push(`**Observed Kp bins without a value:** ${timeTagList(result.kpUnavailableBins)}`);
     }
