@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-12-13
+
+Adds provisional 1-minute Kp, 30-day observed Kp history, an opt-in 27-day Kp outlook, GOES ≥2 MeV electron flux, and opt-in usage reports; fixes K-index alert synoptic expiry and reused-serial Warning extensions.
+
 ## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-11-29 · ⚠️ Breaking
 
 Missing Kp, proton, and probability readings report null instead of 0 and one unissued 24-hour scale no longer hides the rest (breaking output changes); a Warning replaced by its extension leaves the active alert list; flare events can carry SWPC's source region.
