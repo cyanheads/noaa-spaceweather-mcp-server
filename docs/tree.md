@@ -1,6 +1,6 @@
 # noaa-spaceweather-mcp-server - Directory Structure
 
-Generated on: 2026-11-29 19:47:50
+Generated on: 2026-12-13 17:45:02
 
 ```text
 noaa-spaceweather-mcp-server/
@@ -219,6 +219,7 @@ noaa-spaceweather-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

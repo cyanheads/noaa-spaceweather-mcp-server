@@ -12,6 +12,7 @@ await createApp({
   name: 'noaa-spaceweather-mcp-server',
   title: 'noaa-spaceweather-mcp-server',
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: allToolDefinitions,
   resources: [],
   prompts: [],
