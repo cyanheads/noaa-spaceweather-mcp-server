@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.7.0](changelog/0.7.x/0.7.0.md) — 2026-12-15
+
+Look up HF absorption by location and see where gaps in SWPC observations affect storm and solar activity summaries.
+
 ## [0.6.1](changelog/0.6.x/0.6.1.md) — 2026-12-13
 
 Adds provisional 1-minute Kp, 30-day observed Kp history, an opt-in 27-day Kp outlook, GOES ≥2 MeV electron flux, and opt-in usage reports; fixes K-index alert synoptic expiry and reused-serial Warning extensions.

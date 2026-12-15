@@ -1,6 +1,6 @@
 # noaa-spaceweather-mcp-server - Directory Structure
 
-Generated on: 2026-12-15 12:02:41
+Generated on: 2026-12-15 12:26:08
 
 ```text
 noaa-spaceweather-mcp-server/
@@ -30,6 +30,7 @@ noaa-spaceweather-mcp-server/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
 │   ├── 0.6.x/
+│   ├── 0.7.x/
 │   └── template.md
 ├── docs/
 │   ├── design.md

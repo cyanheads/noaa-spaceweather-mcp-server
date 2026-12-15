@@ -1,7 +1,7 @@
 {
   "manifest_version": "0.3",
   "name": "noaa-spaceweather-mcp-server",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Check NOAA SWPC storm scales, Kp, aurora, solar wind, solar activity, HF absorption and alerts.",
   "author": {
     "name": "cyanheads",
