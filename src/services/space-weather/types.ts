@@ -456,6 +456,14 @@ export interface SolarRegion {
   xFlareProbability: number | null;
 }
 
+/** One SWPC archive row supplies both outlooks. No eligible row yields null and []. */
+export interface SolarForecast {
+  /** SWPC's 24-hour PCAF text, null when absent. The archive gives no exact issue time. */
+  polarCapAbsorption: string | null;
+  /** The three UTC days following the archive date. */
+  probabilities: SolarProbabilities[];
+}
+
 /**
  * Flare probability forecast for one day. Each probability is exposed under both
  * a legacy date-specific name (`*1Day`) and a date-neutral alias — the latter
@@ -517,6 +525,9 @@ export interface ElectronFlux {
 
 // ── Alert types ────────────────────────────────────────────────────────────
 
+/** Storm levels printed in SWPC Watch outlooks, including explicitly quiet days. */
+export const WATCH_LEVELS = ['G1', 'G2', 'G3', 'G4', 'G5', 'None'] as const;
+
 /** Parsed SWPC alert/watch/warning. */
 export interface SpaceWeatherAlert {
   /**
@@ -575,6 +586,8 @@ export interface SpaceWeatherAlert {
    * message code, e.g. "Geomagnetic", "Radio Blackout", "Solar Radiation".
    */
   phenomenon: string;
+  /** UTC Watch dates in bulletin order. Null levels were unreadable, distinct from quiet days. */
+  predictedDays: { date: string; level: (typeof WATCH_LEVELS)[number] | null }[];
   /** Short SWPC feed product ID, e.g. "K04W", "EF3A". See messageCode for the full code. */
   productId: string;
   /** Product type derived from the code prefix. */
@@ -593,6 +606,8 @@ export interface SpaceWeatherAlert {
    * through {@link SpaceWeatherAlert.cancelsSerialNumber} instead.
    */
   supersedes: boolean;
+  /** ISO 8601 UTC crossing stated by this record, or null without a usable threshold line. */
+  thresholdReachedAt: string | null;
   /** Validity-window start as ISO 8601 UTC ("Valid From"/"Begin Time" line), null if absent. */
   validFrom: string | null;
   /**
@@ -600,7 +615,7 @@ export interface SpaceWeatherAlert {
    * one. Read from a "Valid To" / "Now Valid Until" / "End Time" label when the product
    * carries one. A Watch carries none, so its end is derived from the "Highest Storm
    * Level Predicted by Day:" list instead: the end of the last listed UTC day whose
-   * level is not "None" (a trailing None day forecasts quiet rather than extending
+   * level is G1–G5 (a trailing None day forecasts quiet rather than extending
    * coverage), with the year taken from `issueDatetime`. A cancellation's "Cancelled
    * Level Predicted:" list is a different header and yields nothing. A non-cancelled
    * K-index Alert (`ALTK0n`) carries no end label either, so its end is derived from its

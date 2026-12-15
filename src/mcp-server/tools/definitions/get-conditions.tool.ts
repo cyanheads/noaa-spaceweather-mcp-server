@@ -13,6 +13,7 @@ import {
   timeTagList,
 } from '@/services/space-weather/kp-headline.js';
 import { getSpaceWeatherService } from '@/services/space-weather/space-weather-service.js';
+import { swpcInstant } from '@/services/space-weather/swpc-products.js';
 import type { NoaaScaleEntry, NoaaScalesPeriod } from '@/services/space-weather/types.js';
 
 // ── Output sub-schemas ──────────────────────────────────────────────────────
@@ -205,9 +206,7 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
       ),
   }),
   output: z.object({
-    observedAt: z
-      .string()
-      .describe('ISO 8601 UTC stamp for the latest scales period, e.g. "2026-06-04T15:00:00Z".'),
+    observedAt: z.string().describe('Latest scales timestamp (ISO 8601 UTC if available).'),
     currentKp: z
       .number()
       .nullable()
@@ -258,10 +257,8 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
       .describe('Latest observed R/S/G levels.'),
     forecast: z
       .array(ForecastPeriodSchema)
-      .describe('3-day scale forecast, oldest first; starts with today (the date of observedAt).'),
-    summary: z
-      .string()
-      .describe('Plain-language status, e.g. "G2 moderate geomagnetic storm in progress."'),
+      .describe('3-day outlook from the observation date, oldest first.'),
+    summary: z.string().describe('Historical if the scales are over an hour old or undated.'),
     discussion: DiscussionSchema.nullable().describe(
       'SWPC Forecast Discussion; null unless include_discussion is true.',
     ),
@@ -271,7 +268,7 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
     notice: z
       .string()
       .optional()
-      .describe('Set when the provisional 1-min Kp feed is unavailable or empty.'),
+      .describe('Old or undated scales, or empty or unavailable 1-min Kp.'),
   },
 
   enrichmentTrailer: {
@@ -290,10 +287,10 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
     {
       reason: 'feed_moved',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed returns a permanent 4xx, a 501, or a redirect the client cannot follow; the scales feed lacks its latest observed period (key "0") or carries a malformed required scale field; or the forecast discussion has no topic section. Fails in one attempt.',
+      when: 'Permanent SWPC 4xx (e.g. 404, 410, 401, 403), 501, redirect the client cannot follow, or malformed required JSON product (wrong shape or no usable rows in a nonempty array). The scales product can also lack period "0" or a required scale, or the forecast discussion can lack a topic section. Fails in one attempt.',
       retryable: false,
       recovery:
-        'Retrying will not help — the SWPC feed path no longer resolves or no longer has the expected shape; the feed URL needs updating against SWPC current inventory.',
+        'Retrying will not help. Check the feed path and product format against the current SWPC inventory.',
     },
   ],
 
@@ -313,9 +310,21 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
     // The whole observed feed is in scope: its latest bin with a value, and every gap.
     const { headline } = kpHeadline(kpObs);
     const { fields: estimatedFields, notice: estimatedNotice } = kpEstimated1mFields(estimated1m);
-    if (estimatedNotice) ctx.enrich.notice(estimatedNotice);
-
     const today = scales.today;
+    const observed = swpcInstant(today.observedAt);
+    const now = Date.now();
+    const ageMs = observed ? now - observed.getTime() : null;
+    const fresh = ageMs !== null && ageMs <= 60 * 60_000;
+    const sameDay =
+      observed?.toISOString().slice(0, 10) === new Date(now).toISOString().slice(0, 10);
+    const ageNotice =
+      ageMs === null
+        ? 'NOAA scale freshness is unknown because the observation time is missing or invalid.'
+        : fresh
+          ? null
+          : `NOAA scale observations are ${Math.floor(ageMs / 60_000)} minutes old.`;
+    const notices = [ageNotice, estimatedNotice].filter(Boolean);
+    if (notices.length) ctx.enrich.notice(notices.join(' '));
 
     // Build summary — incorporate both current conditions and notable forecast activity.
     const parts = [
@@ -332,22 +341,29 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
       }
     }
     const outlook = peak
-      ? `${joinWords([`G${peak.scale}`, peak.text?.toLowerCase(), 'geomagnetic storm'])} forecast for ${peak.date === today.date ? 'today' : peak.date}.`
+      ? `${joinWords([`G${peak.scale}`, peak.text?.toLowerCase(), 'geomagnetic storm'])} forecast for ${fresh && sameDay && peak.date === today.date ? 'today' : peak.date || 'an unspecified date'}.`
       : '';
     const unissued = [today.G, today.R, today.S].filter((entry) => entry.scale === null).length;
     const summaryParts: string[] = [];
     if (parts.length > 0) {
-      summaryParts.push(`${parts.join('; ')} in progress.`);
+      summaryParts.push(`${parts.join('; ')} ${fresh ? 'in progress' : 'observed'}.`);
     }
     if (unissued === 3) summaryParts.push('Latest NOAA scale observations are unavailable.');
     else if (unissued > 0) summaryParts.push('Latest NOAA scale observations are incomplete.');
     if (summaryParts.length === 0) {
       summaryParts.push(
-        outlook ? `Quiet now — ${outlook}` : 'Quiet conditions — no significant storms active.',
+        !fresh
+          ? `Quiet conditions observed.${outlook ? ` ${outlook}` : ''}`
+          : outlook
+            ? `Quiet now — ${outlook}`
+            : 'Quiet conditions — no significant storms active.',
       );
     } else if (outlook) {
       summaryParts.push(outlook);
     }
+
+    if (!fresh)
+      summaryParts.unshift(observed ? `${today.observedAt} —` : 'Observation time unknown —');
 
     return {
       observedAt: today.observedAt,
@@ -398,7 +414,9 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
 
     const lines: string[] = [];
     lines.push('## Space Weather Conditions');
-    lines.push(`**Observed:** ${escapeMarkdownInline(result.observedAt)} UTC`);
+    lines.push(
+      `**Observed:** ${escapeMarkdownInline(result.observedAt || 'unknown')}${swpcInstant(result.observedAt) ? ' UTC' : ''}`,
+    );
     lines.push('');
     lines.push(`**Summary:** ${escapeMarkdownInline(result.summary)}`);
     lines.push('');
@@ -427,7 +445,13 @@ export const getConditions = tool('noaa_spaceweather_get_conditions', {
     lines.push(...levelLines(result.today));
     if (result.forecast.length > 0) {
       lines.push('');
-      lines.push('### 3-Day Forecast (starts today)');
+      const start = result.forecast[0]?.date;
+      const utcToday = new Date(Date.now()).toISOString().slice(0, 10);
+      const today =
+        start === utcToday && swpcInstant(result.observedAt)?.toISOString().startsWith(utcToday);
+      lines.push(
+        `### 3-Day Forecast${start ? ` (starts ${today ? 'today' : escapeMarkdownInline(start)})` : ''}`,
+      );
       for (const day of result.forecast) {
         const cells = [
           day.G.scale === null ? 'G: Not issued' : levelText(day.G),

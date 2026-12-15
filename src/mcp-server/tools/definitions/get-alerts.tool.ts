@@ -7,7 +7,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { getSpaceWeatherService } from '@/services/space-weather/space-weather-service.js';
-import type { SpaceWeatherAlert } from '@/services/space-weather/types.js';
+import { type SpaceWeatherAlert, WATCH_LEVELS } from '@/services/space-weather/types.js';
 
 /**
  * Why a record was left out of an `active_only=true` result, in the precedence order a
@@ -234,11 +234,7 @@ const AlertSchema = z
     productType: z
       .enum(['Warning', 'Watch', 'Alert', 'Summary', 'Other'])
       .describe('Product type, from the code prefix.'),
-    level: z
-      .number()
-      .describe(
-        'NOAA scale level 0–5 stated in the body; 0 means no scale is stated, not zero severity.',
-      ),
+    level: z.number().describe('NOAA level 0–5. 0 means unstated, not zero severity.'),
     noaaScale: z
       .string()
       .nullable()
@@ -246,25 +242,39 @@ const AlertSchema = z
     cancelled: z
       .boolean()
       .describe(
-        'True when this record cancels an earlier product; the cancelled product itself stays false. Always false under active_only=true, which drops both.',
+        'True only on the cancellation notice. active_only=true drops both notice and target.',
       ),
     serialNumber: z
       .string()
       .nullable()
       .describe(
-        'SWPC serial number, e.g. "1125"; null when absent. Unique only within messageCode; the Cancel, Extension to, and Continuation of Serial Number lines in message point at it.',
+        'SWPC serial, e.g. "1125", or null. Cancel, Extension and Continuation links use it within messageCode. Reissues can reuse it.',
       ),
     phenomenon: z.string().describe('Phenomenon from the scale letter, e.g. "Geomagnetic".'),
     issueDatetime: z.string().describe('ISO 8601 issue time.'),
-    validFrom: z
-      .string()
+    thresholdReachedAt: z.iso
+      .datetime()
       .nullable()
-      .describe('ISO 8601 UTC validity start stated in the body; null when none.'),
+      .describe('Threshold crossing in UTC, null without a valid Threshold Reached line.'),
+    predictedDays: z
+      .array(
+        z
+          .object({
+            date: z.iso.date().describe('UTC day.'),
+            level: z
+              .enum(WATCH_LEVELS)
+              .nullable()
+              .describe('None means quiet, null means unreadable.'),
+          })
+          .describe('Daily forecast.'),
+      )
+      .describe('Watch days in bulletin order. Unresolved dates omitted.'),
+    validFrom: z.string().nullable().describe('Stated ISO 8601 UTC start or null.'),
     validTo: z
       .string()
       .nullable()
       .describe(
-        'ISO 8601 UTC validity end; end of the last storm day for a Watch, or synoptic period end for a K-index Alert. Null when none.',
+        'ISO 8601 UTC end. Label wins, then last Watch storm day or K-index Alert synoptic end, else null.',
       ),
     message: z.string().describe('Full plain-text message.'),
   })
@@ -272,7 +282,7 @@ const AlertSchema = z
 
 export const getAlerts = tool('noaa_spaceweather_get_alerts', {
   title: 'Get Space Weather Alerts',
-  description: `Active SWPC alerts, watches, and warnings — parsed into structured records with product type, NOAA scale and level, issue time, serial number, validity window, and plain text. Covers geomagnetic storms, radio blackouts, and radiation storms. With active_only=false, also returns informational summaries, expired notices, and cancellations. max_age_hours controls how far back to look for candidates (default 48 h) — under active_only=true it does not cut off a product whose validity end is still in the future, and under active_only=false it is a literal age cutoff. The SWPC feed holds roughly the last 30 days of products.`,
+  description: `Active SWPC alerts, watches, and warnings with product type, NOAA scale and level, issue time, serial number, validity window, threshold crossing, daily Watch predictions and full text. Covers geomagnetic storms, radio blackouts, and radiation storms. With active_only=false, also returns informational summaries, expired notices, and cancellations. max_age_hours controls how far back to look for candidates (default 48 h) — under active_only=true it does not cut off a product whose validity end is still in the future, and under active_only=false it is a literal age cutoff. The SWPC feed holds roughly the last 30 days of products.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     active_only: z
@@ -313,11 +323,11 @@ export const getAlerts = tool('noaa_spaceweather_get_alerts', {
     {
       reason: 'feed_moved',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403), a 501, or a redirect the client cannot follow. Fails in one attempt.',
+      when: 'Permanent SWPC 4xx (e.g. 404, 410, 401, 403), 501, redirect the client cannot follow, or malformed required JSON product (wrong shape or no usable rows in a nonempty array). Fails in one attempt.',
       retryable: false,
       thrownBy: 'service',
       recovery:
-        'Retrying will not help — the SWPC feed path no longer resolves or no longer has the expected shape; the feed URL needs updating against SWPC current inventory.',
+        'Retrying will not help. Check the feed path and product format against the current SWPC inventory.',
     },
   ],
 
@@ -390,6 +400,8 @@ export const getAlerts = tool('noaa_spaceweather_get_alerts', {
         serialNumber: a.serialNumber,
         phenomenon: a.phenomenon,
         issueDatetime: a.issueDatetime,
+        thresholdReachedAt: a.thresholdReachedAt,
+        predictedDays: a.predictedDays,
         validFrom: a.validFrom,
         validTo: a.validTo,
         message: a.message,
@@ -484,6 +496,9 @@ export const getAlerts = tool('noaa_spaceweather_get_alerts', {
         );
         if (alert.validFrom) lines.push(`**Valid From:** ${escapeMarkdownInline(alert.validFrom)}`);
         if (alert.validTo) lines.push(`**Valid To:** ${escapeMarkdownInline(alert.validTo)}`);
+        lines.push(`**Threshold reached:** ${alert.thresholdReachedAt ?? 'unknown'}`);
+        const days = alert.predictedDays.map(({ date, level }) => `${date} ${level ?? 'unknown'}`);
+        lines.push(`**Predicted days:** ${days.length ? days.join(' | ') : '[]'}`);
         lines.push('');
         lines.push(escapeMarkdownInline(alert.message));
       }

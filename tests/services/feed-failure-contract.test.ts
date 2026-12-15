@@ -21,6 +21,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getAlerts } from '@/mcp-server/tools/definitions/get-alerts.tool.js';
 import { getAuroraForecast } from '@/mcp-server/tools/definitions/get-aurora-forecast.tool.js';
 import { getConditions } from '@/mcp-server/tools/definitions/get-conditions.tool.js';
+import { getHfAbsorption } from '@/mcp-server/tools/definitions/get-hf-absorption.tool.js';
 import { getKpIndex } from '@/mcp-server/tools/definitions/get-kp-index.tool.js';
 import { getSolarActivity } from '@/mcp-server/tools/definitions/get-solar-activity.tool.js';
 import { getSolarWind } from '@/mcp-server/tools/definitions/get-solar-wind.tool.js';
@@ -41,6 +42,7 @@ const BASE_URL = 'https://services.swpc.noaa.gov';
 const SCALES_PATH = '/products/noaa-scales.json';
 const DISCUSSION_PATH = '/text/discussion.txt';
 const KP_OBSERVED_PATH = '/products/noaa-planetary-k-index.json';
+const KP_FORECAST_PATH = '/products/noaa-planetary-k-index-forecast.json';
 const KP_ESTIMATED_1M_PATH = '/json/planetary_k_index_1m.json';
 const KP_OUTLOOK_PATH = '/text/27-day-outlook.txt';
 const KP_DAILY_PATH = '/text/daily-geomagnetic-indices.txt';
@@ -98,7 +100,7 @@ const FEED_BODIES: Record<string, unknown> = {
   ],
   [KP_OUTLOOK_PATH]: SWPC_OUTLOOK_27D,
   [KP_DAILY_PATH]: SWPC_DAILY_INDICES,
-  '/products/noaa-planetary-k-index-forecast.json': [
+  [KP_FORECAST_PATH]: [
     { time_tag: '2026-09-17T03:00:00', kp: 2, observed: 'predicted', noaa_scale: null },
   ],
   [AURORA_PATH]: {
@@ -260,6 +262,114 @@ afterEach(() => {
   vi.useRealTimers();
   globalThis.fetch = realFetch;
   vi.restoreAllMocks();
+});
+
+describe('required SWPC products (#71)', () => {
+  const products: {
+    path: string;
+    definition: Parameters<typeof runToolContract>[0];
+    input?: Record<string, unknown>;
+  }[] = [
+    { path: SCALES_PATH, definition: getConditions },
+    { path: KP_OBSERVED_PATH, definition: getKpIndex },
+    { path: KP_FORECAST_PATH, definition: getKpIndex },
+    { path: ALERTS_PATH, definition: getAlerts },
+    { path: AURORA_PATH, definition: getAuroraForecast },
+    { path: WIND_PATH, definition: getSolarWind },
+    { path: '/json/rtsw/rtsw_mag_1m.json', definition: getSolarWind },
+    ...[
+      XRAY_PATH,
+      FLARES_PATH,
+      F107_PATH,
+      ELECTRONS_1D_PATH,
+      '/json/solar_probabilities.json',
+      '/json/goes/primary/integral-protons-plot-3-day.json',
+    ].map((path) => ({ path, definition: getSolarActivity })),
+    {
+      path: '/json/solar_regions.json',
+      definition: getSolarActivity,
+      input: { include_regions: true },
+    },
+    { path: ELECTRONS_3D_PATH, definition: getSolarActivity, input: { electron_hours: 48 } },
+    { path: ELECTRONS_7D_PATH, definition: getSolarActivity, input: { electron_hours: 168 } },
+  ];
+  it.each(
+    products.flatMap((product) =>
+      ['null', '{"error":"unavailable"}', '[{}]'].map((body) => ({ ...product, body })),
+    ),
+  )(
+    '$path rejects $body once with its declared recovery',
+    async ({ path, definition, input, body }) => {
+      const result = await callWithFailure(definition, input ?? {}, path, body200(body));
+      const hint = declaredRecovery(definition, 'feed_moved');
+      expect(errorOf(result)).toMatchObject({
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        data: { reason: 'feed_moved', path, retryable: false, recovery: { hint } },
+      });
+      expect(textOf(result)).toContain(`Recovery: ${hint}`);
+      expect(textOf(result)).toContain('(reason feed_moved · not retryable)');
+      expect(attemptsFor(path)).toBe(1);
+    },
+  );
+});
+
+describe('strict 3-hour values (#72)', () => {
+  beforeEach(() => vi.setSystemTime(new Date('2026-09-17T12:00:00Z')));
+
+  it.each([getKpIndex, getConditions])(
+    '$name reports only valid Kp observations',
+    async (definition) => {
+      const gap = { time_tag: '2026-09-17T09:00:00', Kp: '5junk' };
+      installFetch(
+        KP_OBSERVED_PATH,
+        body200(JSON.stringify([{ time_tag: '2026-09-17T06:00:00', Kp: 3.33 }, gap])),
+      );
+      const result = await runToolContract(definition, {});
+      expect(result.structuredContent).toMatchObject({
+        currentKp: 3.33,
+        currentGScale: 0,
+        currentKpTimeTag: '2026-09-17T06:00:00Z',
+        kpUnavailableBins: ['2026-09-17T09:00:00Z'],
+      });
+      expect(textOf(result)).toContain('**Current Kp:** 3.33');
+      expect(textOf(result)).toContain('bins without a value:** 2026-09-17T09:00:00Z');
+      installFetch(KP_OBSERVED_PATH, body200(JSON.stringify([{ ...gap, Kp: -1 }])));
+      const missing = await runToolContract(definition, {});
+      expect(missing.structuredContent).toMatchObject({
+        currentKp: null,
+        currentGScale: null,
+        auroraLatitude: null,
+        currentKpTimeTag: null,
+        kpUnavailableBins: ['2026-09-17T09:00:00Z'],
+      });
+      expect(textOf(missing)).toContain('**Current Kp:** unavailable');
+    },
+  );
+
+  it('lists only forward gaps, with no derived scale', async () => {
+    installFetch(
+      KP_FORECAST_PATH,
+      body200(
+        JSON.stringify([
+          { time_tag: '2026-09-17T09:00:00', observed: 'observed', kp: 99 },
+          { time_tag: '2026-09-17T12:00:00', observed: 'estimated', kp: '5junk' },
+          { time_tag: '2026-09-17T15:00:00', observed: 'predicted', kp: 99 },
+          { time_tag: '2026-09-17T18:00:00', observed: 'predicted', kp: '8.67' },
+        ]),
+      ),
+    );
+    const result = await runToolContract(getKpIndex, {});
+    expect(result.structuredContent).toMatchObject({
+      forecast: [{ kp: 8.67, gScale: 4 }],
+      forecastUnavailableBins: ['2026-09-17T12:00:00Z', '2026-09-17T15:00:00Z'],
+    });
+    expect(textOf(result)).toContain('**Forecast bins without a value:**');
+    for (const hour of ['12', '15']) {
+      expect(textOf(result)).toContain(`2026-09-17T${hour}:00:00Z`);
+      expect(textOf(result)).not.toContain(`2026-09-17T${hour}:00:00Z: Kp`);
+    }
+    expect(textOf(result)).toContain('Kp 8.67 | G-scale 4');
+  });
 });
 
 describe('feed failure classification by upstream failure class', () => {
@@ -697,6 +807,7 @@ describe('get_conditions periods and unissued scale levels (#47, #49)', () => {
   ] as const)(
     'returns the rest of the snapshot when the latest %s level is unissued',
     async (category, name) => {
+      vi.setSystemTime(new Date('2026-10-21T05:37:00Z'));
       const result = await callWithFailure(
         getConditions,
         { include_discussion: true },
@@ -1160,6 +1271,8 @@ describe('fail-fast and neighbouring-error regressions', () => {
  * `format()` carries them to `content[]`. The feed body is a slice of a live draw.
  */
 describe('get_aurora_forecast local lookup through the real service (#36, #37)', () => {
+  beforeEach(() => vi.setSystemTime(new Date(OVATION_SNAPSHOT_SLICE['Forecast Time'])));
+
   type LocalLookup = {
     auroraPercent: number;
     darkness: string;
@@ -1239,6 +1352,7 @@ describe('contract reachability across the tool surface', () => {
     name: string;
     definition: Parameters<typeof runToolContract>[0];
     path: string;
+    input?: Parameters<typeof runToolContract>[1];
   }[] = [
     { name: 'noaa_spaceweather_get_conditions', definition: getConditions, path: SCALES_PATH },
     { name: 'noaa_spaceweather_get_kp_index', definition: getKpIndex, path: KP_OBSERVED_PATH },
@@ -1250,48 +1364,60 @@ describe('contract reachability across the tool surface', () => {
     { name: 'noaa_spaceweather_get_solar_wind', definition: getSolarWind, path: WIND_PATH },
     { name: 'noaa_spaceweather_get_solar_activity', definition: getSolarActivity, path: XRAY_PATH },
     { name: 'noaa_spaceweather_get_alerts', definition: getAlerts, path: ALERTS_PATH },
+    {
+      name: 'noaa_spaceweather_get_hf_absorption',
+      definition: getHfAbsorption,
+      path: '/text/drap_global_frequencies.txt',
+      input: { latitude: 0, longitude: 0 },
+    },
   ];
 
-  it.each(TOOLS)('$name produces feed_moved on the wire', async ({ definition, path }) => {
-    const result = await callWithFailure(definition, {}, path, httpStatus(404, 'Not Found'));
-    const error = errorOf(result);
-    const hint = declaredRecovery(definition, 'feed_moved');
+  it.each(TOOLS)(
+    '$name produces feed_moved on the wire',
+    async ({ definition, path, input = {} }) => {
+      const result = await callWithFailure(definition, input, path, httpStatus(404, 'Not Found'));
+      const error = errorOf(result);
+      const hint = declaredRecovery(definition, 'feed_moved');
 
-    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
-    expect(error.data?.reason).toBe('feed_moved');
-    expect(error.data?.retryable).toBe(false);
-    expect(error.data?.recovery).toEqual({ hint });
-    expect(textOf(result)).toContain(`Recovery: ${hint}`);
-    expect(textOf(result)).toContain('(reason feed_moved · not retryable)');
-    expect(error.data?.path).toBe(path);
-    expect(attemptsFor(path)).toBe(1);
-  });
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data?.reason).toBe('feed_moved');
+      expect(error.data?.retryable).toBe(false);
+      expect(error.data?.recovery).toEqual({ hint });
+      expect(textOf(result)).toContain(`Recovery: ${hint}`);
+      expect(textOf(result)).toContain('(reason feed_moved · not retryable)');
+      expect(error.data?.path).toBe(path);
+      expect(attemptsFor(path)).toBe(1);
+    },
+  );
 
   /**
    * The service throws `feed_unavailable` without a `retryable` of its own; the
    * contract entry's `retryable: true` reaches the wire at the handler boundary, on
    * `data` and as the closing trailer's `retryable` term.
    */
-  it.each(TOOLS)('$name produces feed_unavailable on the wire', async ({ definition, path }) => {
-    const result = await callWithFailure(
-      definition,
-      {},
-      path,
-      httpStatus(503, 'Service Unavailable'),
-    );
-    const error = errorOf(result);
-    const hint = declaredRecovery(definition, 'feed_unavailable');
+  it.each(TOOLS)(
+    '$name produces feed_unavailable on the wire',
+    async ({ definition, path, input = {} }) => {
+      const result = await callWithFailure(
+        definition,
+        input,
+        path,
+        httpStatus(503, 'Service Unavailable'),
+      );
+      const error = errorOf(result);
+      const hint = declaredRecovery(definition, 'feed_unavailable');
 
-    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
-    expect(error.data?.reason).toBe('feed_unavailable');
-    expect(error.data?.retryable).toBe(true);
-    expect(error.data?.recovery).toEqual({ hint });
-    expect(textOf(result)).toContain(`Recovery: ${hint}`);
-    expect(textOf(result)).toContain('(reason feed_unavailable · retryable)');
-    expect(error.data?.path).toBe(path);
-    expect(error.data?.retryAttempts).toBe(4);
-    expect(attemptsFor(path)).toBe(4);
-  });
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.data?.reason).toBe('feed_unavailable');
+      expect(error.data?.retryable).toBe(true);
+      expect(error.data?.recovery).toEqual({ hint });
+      expect(textOf(result)).toContain(`Recovery: ${hint}`);
+      expect(textOf(result)).toContain('(reason feed_unavailable · retryable)');
+      expect(error.data?.path).toBe(path);
+      expect(error.data?.retryAttempts).toBe(4);
+      expect(attemptsFor(path)).toBe(4);
+    },
+  );
 
   it('gives the two feed reasons opposite retry guidance on every tool', () => {
     for (const { definition } of TOOLS) {
@@ -1846,14 +1972,16 @@ describe('Kp feeds wire contract: request counts, maxRetries: 0 best-effort degr
   });
 
   it('degrades daily indices in 1 attempt on 503, 404, 0-row body, and hang, and composes notices with #66 (#69)', async () => {
+    // The one measured midnight bin splits the missing range. The latest completed bin gets a grace period.
+    const gaps =
+      '2026-08-18T12:00:00Z to 2026-09-16T21:00:00Z, 2026-09-17T03:00:00Z to 2026-09-17T06:00:00Z';
     // 503 -> 1 attempt, keeps JSON bins + missing-range retryable notice
     installFetch(KP_DAILY_PATH, httpStatus(503, 'Service Unavailable'));
     const res503 = await runToolContract(getKpIndex, { window_days: 30 });
     expect(res503.isError).toBeFalsy();
     expect((res503.structuredContent as { observed: unknown[] }).observed).toHaveLength(1);
-    expect((res503.structuredContent as { notice?: string }).notice).toContain(
-      '2026-08-18 to 2026-09-17 UTC',
-    );
+    expect((res503.structuredContent as { notice?: string }).notice).toContain(gaps);
+    expect(allTextOf(res503)).toContain(gaps);
     expect((res503.structuredContent as { notice?: string }).notice).toContain(
       'Retry in 30–60 seconds',
     );
@@ -1883,7 +2011,10 @@ describe('Kp feeds wire contract: request counts, maxRetries: 0 best-effort degr
     expect(resBoth.isError).toBeFalsy();
     const combinedNotice = (resBoth.structuredContent as { notice?: string }).notice ?? '';
     expect(combinedNotice).toContain('Provisional 1-minute estimated Kp is unavailable');
-    expect(combinedNotice).toContain('Extended Kp history (2026-08-18 to 2026-09-17 UTC)');
+    expect(combinedNotice).toContain('Extended Kp history is unavailable');
+    expect(combinedNotice).toContain('Retrying will not help');
+    expect(combinedNotice).toContain(gaps);
+    expect(allTextOf(resBoth)).toContain(gaps);
     expect(allTextOf(resBoth)).toContain('Provisional 1-minute estimated Kp is unavailable');
     expect(allTextOf(resBoth)).toContain('Extended Kp history');
     expect(attemptsFor(KP_ESTIMATED_1M_PATH)).toBe(1);

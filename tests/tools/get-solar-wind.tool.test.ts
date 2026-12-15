@@ -3,8 +3,8 @@
  * @module tests/tools/get-solar-wind.tool.test
  */
 
-import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SolarWindMag, SolarWindPlasma } from '@/services/space-weather/types.js';
 
 vi.mock('@/services/space-weather/space-weather-service.js', () => ({
@@ -119,8 +119,7 @@ describe('getSolarWind', () => {
     expect(result.latestPlasma!.speedKmS).toBe(450);
     expect(result.latestMag).not.toBeNull();
 
-    // A populated window explains nothing — no notice.
-    expect(getEnrichment(ctx).notice).toBeUndefined();
+    expect(getEnrichment(ctx).notice).toContain('1 gap');
   });
 
   it('returns every windowed record, newest last, one rendered line each', async () => {
@@ -352,6 +351,9 @@ describe('getSolarWind', () => {
         bt: 15.2,
       },
       bzStatus: 'Southward Bz -15 nT — storm-driving conditions.',
+      plasmaWindowStart: '2026-06-04T14:00:00Z',
+      magWindowStart: '2026-06-04T14:00:00Z',
+      bzMinutesInWindow: 1,
       plasmaCount: 1,
       magCount: 1,
       latestFeedPlasmaTime: '2026-06-04T14:00:00Z',
@@ -389,6 +391,9 @@ describe('getSolarWind', () => {
       latestPlasma: null,
       latestMag: null,
       bzStatus: 'Bz data unavailable.',
+      plasmaWindowStart: null,
+      magWindowStart: null,
+      bzMinutesInWindow: 0,
       plasmaCount: 0,
       magCount: 0,
       latestFeedPlasmaTime: '2026-06-04T14:00:00Z',
@@ -413,6 +418,98 @@ describe('getSolarWind', () => {
     expect(text).not.toContain('series not included');
     expect(text).not.toMatch(/null|undefined|NaN/);
   });
+});
+
+describe('Solar wind coverage (#77)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-15T03:35:00Z'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('takes feed freshness from plasma and Bz from the last magnetic record', async () => {
+    mockService([makePlasmaReading(5 / 60)], [makeMagReading(156 / 60, -14)]);
+    const result = await runToolContract(getSolarWind, { resolution: 'summary' });
+    expect(result.structuredContent).toMatchObject({
+      feedStalenessHours: 0.08,
+      bzStatus: 'Southward Bz -14 nT — storm-driving conditions.',
+      latestFeedMagTime: '2026-12-15T00:59:00.000Z',
+      bzSouthMinutesInWindow: 1,
+    });
+    expect(result.structuredContent).toMatchObject({
+      notice: expect.stringContaining(
+        'magnetic field coverage in the requested 3-hour window: 2026-12-15T00:59:00.000Z to 2026-12-15T00:59:00.000Z (start over 10 min late, end over 10 min early)',
+      ),
+    });
+  });
+
+  it('allows ten minutes at both edges and nine missing records internally', async () => {
+    mockService(
+      makePlasmaMinuteSeries(60, () => 450).slice(10, 51),
+      makeMagMinuteSeries(60, () => null).filter((_, i) => i % 10 === 0),
+    );
+    const result = await runToolContract(getSolarWind, { window_hours: 1 });
+    expect(result.structuredContent).not.toHaveProperty('notice');
+    expect(result.structuredContent).toMatchObject({
+      plasmaWindowStart: '2026-12-15T02:45:00.000Z',
+      magWindowStart: '2026-12-15T02:35:00.000Z',
+      bzMinutesInWindow: 0,
+    });
+  });
+
+  it('combines an empty series, eleven-minute edge losses and many gaps in one bounded summary', async () => {
+    const plasma = makePlasmaMinuteSeries(1_440, () => 420).filter(
+      (_, i) => i >= 11 && i <= 1429 && (i % 11 === 0 || i === 1429),
+    );
+    mockService(plasma, []);
+    const result = await runToolContract(getSolarWind, { window_hours: 24, resolution: 'summary' });
+    const coverage =
+      'Limited plasma coverage in the requested 24-hour window: 2026-12-14T03:46:00.000Z to 2026-12-15T03:24:00.000Z (start over 10 min late, end over 10 min early, 128 gaps of at least 10 missing minutes, longest 10 min between 2026-12-14T03:46:00.000Z and 2026-12-14T03:57:00.000Z).';
+    const notice = `${coverage} The feed returned no magnetic field readings from an active spacecraft. Series omitted at resolution="summary" — the latest readings, Bz status, and window statistics come from all 130 plasma and 0 magnetic field records in the window. Pass resolution="reduced" or "full" for the series.`;
+    expect(result.structuredContent).toMatchObject({
+      notice,
+      magWindowStart: null,
+      bzMinutesInWindow: 0,
+    });
+    const text = result.content?.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+    expect(text).toContain(notice);
+    expect(text).toContain('Mag window start:** N/A');
+    expect(text).toContain('Measured Bz in window:** 0 min');
+  });
+
+  it.each(['full', 'reduced', 'summary'] as const)(
+    'reports gaps and coverage before %s emission',
+    async (resolution) => {
+      const plasma = makePlasmaMinuteSeries(240, (i) => (i === 1 ? 900 : 420));
+      const mag = makeMagMinuteSeries(240, (i) =>
+        i === 1 ? -12 : i === 2 ? null : i === 3 ? 2 : 0,
+      ).filter((_, i) => !(i >= 10 && i < 20) && !(i >= 30 && i < 45));
+      mockService(plasma, mag);
+      const result = await runToolContract(getSolarWind, { window_hours: 4, resolution });
+      const warning =
+        'magnetic field coverage in the requested 4-hour window: 2026-12-14T23:35:00.000Z to 2026-12-15T03:34:00.000Z (2 gaps of at least 10 missing minutes, longest 15 min between 2026-12-15T00:04:00.000Z and 2026-12-15T00:20:00.000Z)';
+      expect(result.structuredContent).toMatchObject({
+        notice: expect.stringContaining(warning),
+        plasmaWindowStart: '2026-12-14T23:35:00.000Z',
+        magWindowStart: '2026-12-14T23:35:00.000Z',
+        bzMinutesInWindow: 214,
+        bzSouthMinutesInWindow: 1,
+      });
+      const text = result.content?.map((b) => (b.type === 'text' ? b.text : '')).join('\n');
+      expect(text).toContain(warning);
+      expect(text).toContain('Measured Bz in window:** 214 min');
+      expect(text).toContain('Plasma window start:** 2026-12-14T23:35:00.000Z');
+      expect(text).toContain('Mag window start:** 2026-12-14T23:35:00.000Z');
+      expect(text).not.toContain('plasma coverage');
+      if (resolution !== 'full')
+        expect(result.structuredContent).toMatchObject({
+          notice: expect.stringContaining(`resolution="${resolution}"`),
+        });
+    },
+  );
 });
 
 describe('getSolarWind series resolution', () => {
@@ -508,7 +605,8 @@ describe('getSolarWind series resolution', () => {
     expect(result.bzMinInWindow).toBe(EXTREME_BZ);
 
     const enrichment = getEnrichment(ctx);
-    expect(enrichment.notice).toBeUndefined();
+    expect(enrichment.notice).toContain('start over 10 min late');
+    expect(enrichment.notice).not.toMatch(/resolution/i);
     expect(enrichment.magBucketRecords).toBeUndefined();
     expect(enrichment.magWindowRecords).toBeUndefined();
   });
@@ -538,7 +636,7 @@ describe('getSolarWind series resolution', () => {
 
   it('is byte-identical to full resolution when the window is inside the bound', async () => {
     // 150 minute-cadence records sit under the 200-record bound, so the default
-    // call must reduce nothing — no rewritten series and no enrichment trailer.
+    // call must reduce nothing. The 30-minute shortfall still needs a notice.
     const plasma = makePlasmaMinuteSeries(150, (i) => 400 + (i % 7));
     const mag = makeMagMinuteSeries(150, (i) => -1 - (i % 5));
     mockService(plasma, mag);
@@ -558,7 +656,8 @@ describe('getSolarWind series resolution', () => {
     expect(reduced.magCount).toBe(150);
 
     const enrichment = getEnrichment(reducedCtx);
-    expect(enrichment.notice).toBeUndefined();
+    expect(enrichment.notice).toContain('start over 10 min late');
+    expect(enrichment.notice).not.toMatch(/resolution/i);
     expect(enrichment.magBucketRecords).toBeUndefined();
     expect(enrichment.plasmaBucketRecords).toBeUndefined();
     expect(enrichment.magWindowRecords).toBeUndefined();
@@ -689,6 +788,9 @@ describe('getSolarWind resolution="summary" and window statistics (#38)', () => 
 
   /** Every field `summary` must report identically to the series-carrying resolutions. */
   const HEADLINE_FIELDS = [
+    'plasmaWindowStart',
+    'magWindowStart',
+    'bzMinutesInWindow',
     'latestPlasma',
     'latestMag',
     'bzStatus',
@@ -814,6 +916,9 @@ describe('getSolarWind resolution="summary" and window statistics (#38)', () => 
     mockService([makePlasmaReading(9)], [makeMagReading(9)]);
     const empty = await run({ window_hours: 3, resolution: 'summary' });
     expect(empty.result).toMatchObject({
+      plasmaWindowStart: null,
+      magWindowStart: null,
+      bzMinutesInWindow: 0,
       plasmaCount: 0,
       magCount: 0,
       bzSouthMinutesInWindow: 0,
@@ -829,6 +934,7 @@ describe('getSolarWind resolution="summary" and window statistics (#38)', () => 
     );
     const allNull = await run({ window_hours: 3, resolution: 'summary' });
     expect(allNull.result).toMatchObject({
+      bzMinutesInWindow: 0,
       plasmaCount: 30,
       magCount: 30,
       bzSouthMinutesInWindow: 0,

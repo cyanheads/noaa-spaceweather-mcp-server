@@ -36,7 +36,9 @@ function makeSvc(overrides: Record<string, unknown> = {}) {
     getXrayFlux: vi.fn().mockResolvedValue([]),
     getXrayFlares: vi.fn().mockResolvedValue([]),
     getF107: vi.fn().mockResolvedValue(null),
-    getSolarProbabilities: vi.fn().mockResolvedValue([]),
+    getSolarProbabilities: vi
+      .fn()
+      .mockResolvedValue({ probabilities: [], polarCapAbsorption: null }),
     getProtonFlux: vi.fn().mockResolvedValue([]),
     getElectronFlux: vi.fn().mockResolvedValue([]),
     getSolarRegions: vi.fn().mockResolvedValue([]),
@@ -131,6 +133,8 @@ const mockProbabilities: SolarProbabilities[] = [
   },
 ];
 
+const mockForecast = { probabilities: mockProbabilities, polarCapAbsorption: 'green' };
+
 const mockRegion: SolarRegion = {
   region: 3782,
   latitude: 'N17',
@@ -183,7 +187,7 @@ describe('getSolarActivity', () => {
   it('returns flare classification and S-scale for normal conditions', async () => {
     useSvc({
       getXrayFlux: vi.fn().mockResolvedValue([makeXrayReading(0.5, 1e-6)]), // C-class flux
-      getSolarProbabilities: vi.fn().mockResolvedValue(mockProbabilities),
+      getSolarProbabilities: vi.fn().mockResolvedValue(mockForecast),
       getProtonFlux: vi.fn().mockResolvedValue([makeProtonReading(1)]), // S0 — below threshold
       getSolarRegions: vi.fn().mockResolvedValue([mockRegion]),
     });
@@ -235,7 +239,7 @@ describe('getSolarActivity', () => {
   it('skips solar regions when include_regions=false', async () => {
     const svc = useSvc({
       getXrayFlux: vi.fn().mockResolvedValue([makeXrayReading(0.5)]),
-      getSolarProbabilities: vi.fn().mockResolvedValue(mockProbabilities),
+      getSolarProbabilities: vi.fn().mockResolvedValue(mockForecast),
       getProtonFlux: vi.fn().mockResolvedValue([makeProtonReading(0.1)]),
       getSolarRegions: vi.fn().mockResolvedValue([mockRegion]),
     });
@@ -303,6 +307,7 @@ describe('getSolarActivity', () => {
         ninetyDayMeanSfu: 126,
         reportingSchedule: 'Noon',
       },
+      polarCapAbsorption: 'green',
       probabilities: [
         {
           date: '2026-06-04',
@@ -402,7 +407,26 @@ describe('getSolarActivity', () => {
     expect(text).toContain('W/m²');
   });
 
-  it('rounds proton flux to 3 significant figures, not a raw float (issue #8)', async () => {
+  it.each([
+    [0, 0, 0],
+    [9.999999999999998, 9.99, 0],
+    [9.999, 9.99, 0],
+    [99.97, 99.9, 1],
+    [100, 100, 2],
+    [999.99, 999, 2],
+    [1000, 1000, 3],
+    [9999, 9990, 3],
+    [10000, 10000, 4],
+    [99999, 99900, 4],
+    [100000, 100000, 5],
+  ])('displays %s pfu as %s within S%s', async (raw, fluxPfu, sScale) => {
+    useSvc({ getProtonFlux: vi.fn().mockResolvedValue([makeProtonReading(raw)]) });
+    const result = await runToolContract(getSolarActivity, {});
+    expect(result.structuredContent).toMatchObject({ latestProton: { fluxPfu, sScale }, sScale });
+    expect(contentText(result)).toContain(`${fluxPfu} pfu | **S${sScale}**`);
+  });
+
+  it('truncates proton flux to 3 significant figures (issue #8)', async () => {
     useSvc({
       // Full-precision IEEE-754 value as returned raw by the GOES feed.
       getProtonFlux: vi.fn().mockResolvedValue([makeProtonReading(0.2243340015411377)]),
@@ -412,7 +436,7 @@ describe('getSolarActivity', () => {
     const input = getSolarActivity.input.parse({});
     const result = await getSolarActivity.handler(input, ctx);
 
-    // fluxPfu stays a number, rounded to 3 sig figs — not the raw 16-digit float.
+    // fluxPfu stays a number with 3 significant figures.
     expect(result.latestProton!.fluxPfu).toBe(0.224);
     expect(typeof result.latestProton!.fluxPfu).toBe('number');
 
@@ -422,7 +446,7 @@ describe('getSolarActivity', () => {
     expect(text).toContain('0.224 pfu');
   });
 
-  it('rounds large proton flux to 3 significant figures without scientific notation (issue #8)', async () => {
+  it('truncates large proton flux to 3 significant figures without scientific notation (issue #8)', async () => {
     useSvc({
       getProtonFlux: vi.fn().mockResolvedValue([makeProtonReading(1234.5678)]), // S3 range (≥1000)
     });
@@ -431,15 +455,14 @@ describe('getSolarActivity', () => {
     const input = getSolarActivity.input.parse({});
     const result = await getSolarActivity.handler(input, ctx);
 
-    // toPrecision(3) on a large value rounds the magnitude but stays a plain number.
     expect(result.latestProton!.fluxPfu).toBe(1230);
-    // S-scale is classified from the raw value, unaffected by display rounding.
+    // S-scale is classified from the raw value.
     expect(result.latestProton!.sScale).toBe(3);
   });
 
   it('exposes date-neutral probability aliases alongside the *1Day fields (#16)', async () => {
     useSvc({
-      getSolarProbabilities: vi.fn().mockResolvedValue(mockProbabilities),
+      getSolarProbabilities: vi.fn().mockResolvedValue(mockForecast),
     });
 
     const ctx = createMockContext({ errors: getSolarActivity.errors });
@@ -463,7 +486,7 @@ describe('getSolarActivity', () => {
   });
 
   it('renders each forecast day under the date-neutral probability names in content[]', async () => {
-    useSvc({ getSolarProbabilities: vi.fn().mockResolvedValue(mockProbabilities) });
+    useSvc({ getSolarProbabilities: vi.fn().mockResolvedValue(mockForecast) });
     const ctx = createMockContext({ errors: getSolarActivity.errors });
     const result = await getSolarActivity.handler(getSolarActivity.input.parse({}), ctx);
     const text = (getSolarActivity.format!(result)[0] as { text: string }).text;
@@ -474,7 +497,7 @@ describe('getSolarActivity', () => {
   });
 
   it('renders no legacy *1Day line per forecast day (#40)', async () => {
-    useSvc({ getSolarProbabilities: vi.fn().mockResolvedValue(mockProbabilities) });
+    useSvc({ getSolarProbabilities: vi.fn().mockResolvedValue(mockForecast) });
     const ctx = createMockContext({ errors: getSolarActivity.errors });
     const result = await getSolarActivity.handler(getSolarActivity.input.parse({}), ctx);
     const text = (getSolarActivity.format!(result)[0] as { text: string }).text;
@@ -493,9 +516,10 @@ describe('getSolarActivity', () => {
   it('renders a deprecated *1Day value only when it disagrees with its alias (#40)', async () => {
     const [first, second] = mockProbabilities as [SolarProbabilities, SolarProbabilities];
     useSvc({
-      getSolarProbabilities: vi
-        .fn()
-        .mockResolvedValue([{ ...first, mClass1Day: 21, protons1Day: 6 }, second]),
+      getSolarProbabilities: vi.fn().mockResolvedValue({
+        ...mockForecast,
+        probabilities: [{ ...first, mClass1Day: 21, protons1Day: 6 }, second],
+      }),
     });
     const ctx = createMockContext({ errors: getSolarActivity.errors });
     const result = await getSolarActivity.handler(getSolarActivity.input.parse({}), ctx);
@@ -581,7 +605,7 @@ describe('getSolarActivity flare class with magnitude (#31)', () => {
   );
 
   const BOUNDARY_CASES: [flux: number, expected: string | null][] = [
-    // The precision snap: 4.9e-5 / 1e-5 evaluates to 4.8999999999999995, so a bare
+    // 4.9e-5 / 1e-5 evaluates to 4.8999999999999995, so a bare
     // floor() on the raw quotient reports M4.8 for a flux that is exactly M4.9.
     [4.9e-5, 'M4.9'],
     [9.9e-5, 'M9.9'],
@@ -608,6 +632,35 @@ describe('getSolarActivity flare class with magnitude (#31)', () => {
     expect(await classFor(flux)).toBe(expected);
   });
 
+  it.each([
+    [9.999999999999999e-6, '9.9e-6', 'C9.9'],
+    [9.96e-6, '9.9e-6', 'C9.9'],
+    [4.9e-5, '4.9e-5', 'M4.9'],
+    [4.99e-5, '4.9e-5', 'M4.9'],
+    [1.23499e-3, '1.2e-3', 'X12.3'],
+    [-1.298e-7, '-1.2e-7', null],
+    [0, '0.0e+0', null],
+  ] as const)(
+    'truncates %s to %s on both X-ray series (%s)',
+    async (raw, display, flareClassFull) => {
+      useSvc({ getXrayFlux: vi.fn().mockResolvedValue([makeXrayReading(0, raw)]) });
+      const result = await runToolContract(getSolarActivity, {});
+      const reading = {
+        fluxWm2Value: raw,
+        fluxWm2: `${display} W/m²`,
+        flareClassFull,
+        flareClass: flareClassFull?.[0] ?? 'A',
+      };
+      expect(result.structuredContent).toMatchObject({
+        latestXray: reading,
+        recentXray: [reading],
+      });
+      const text = contentText(result);
+      expect(text.split(`${display} W/m² (raw ${raw})`)).toHaveLength(3);
+      expect(text.split(flareClassFull ?? 'no magnitude')).toHaveLength(3);
+    },
+  );
+
   it('keeps flareClass a bare letter and adds the magnitude alongside it', async () => {
     useSvc({ getXrayFlux: vi.fn().mockResolvedValue([makeXrayReading(0.1, 5.5e-5)]) });
 
@@ -627,7 +680,7 @@ describe('getSolarActivity flare class with magnitude (#31)', () => {
     const result = await getSolarActivity.handler(getSolarActivity.input.parse({}), ctx);
 
     expect(result.latestXray!.fluxWm2Value).toBe(9.167114285446587e-7);
-    expect(result.latestXray!.fluxWm2).toBe('9.2e-7 W/m²');
+    expect(result.latestXray!.fluxWm2).toBe('9.1e-7 W/m²');
     expect(result.recentXray[0]!.fluxWm2Value).toBe(9.167114285446587e-7);
     expect(result.recentXray[0]!.flareClassFull).toBe('B9.1');
   });
@@ -908,6 +961,7 @@ describe('getSolarActivity flare with no recorded peak (#45)', () => {
       recentFlares: [{ ...peaklessFlare, rScale: null }],
       f107: null,
       probabilities: [],
+      polarCapAbsorption: null,
       latestProton: null,
       latestElectron: null,
       sScale: 0,
@@ -1148,21 +1202,24 @@ describe('getSolarActivity with missing proton and probability values (#56)', ()
 
   it('renders a missing forecast probability as unavailable and a published 0 as 0%', async () => {
     useSvc({
-      getSolarProbabilities: vi.fn().mockResolvedValue([
-        {
-          date: '2026-11-29T00:00:00.000Z',
-          cClass1Day: null,
-          cClassProbability: null,
-          mClass1Day: 5,
-          mClassProbability: 5,
-          xClass1Day: 0,
-          xClassProbability: 0,
-          protons1Day: 1,
-          protonEventProbability: 1,
-        },
-        { date: '2026-11-30T00:00:00.000Z', ...UNPUBLISHED_PROBABILITIES },
-        { date: '2026-12-01T00:00:00.000Z', ...UNPUBLISHED_PROBABILITIES },
-      ]),
+      getSolarProbabilities: vi.fn().mockResolvedValue({
+        polarCapAbsorption: null,
+        probabilities: [
+          {
+            date: '2026-11-29T00:00:00.000Z',
+            cClass1Day: null,
+            cClassProbability: null,
+            mClass1Day: 5,
+            mClassProbability: 5,
+            xClass1Day: 0,
+            xClassProbability: 0,
+            protons1Day: 1,
+            protonEventProbability: 1,
+          },
+          { date: '2026-11-30T00:00:00.000Z', ...UNPUBLISHED_PROBABILITIES },
+          { date: '2026-12-01T00:00:00.000Z', ...UNPUBLISHED_PROBABILITIES },
+        ],
+      }),
     });
 
     const result = await runToolContract(getSolarActivity, {});
@@ -1298,6 +1355,7 @@ describe('getSolarActivity replayed through the real service with missing upstre
 
   afterEach(() => {
     globalThis.fetch = realFetch;
+    vi.useRealTimers();
   });
 
   it('answers with the newest finite proton and X-ray readings when the newest record is NaN', async () => {
@@ -1325,7 +1383,64 @@ describe('getSolarActivity replayed through the real service with missing upstre
     expect(text).toContain('**Radiation Storm:** No radiation storm (S-scale 0)');
   });
 
+  it('reads the archive once among seven default feeds and preserves each M column (#82)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-15T03:35:00Z') });
+    bodies['/json/solar_probabilities.json'] = JSON.stringify([
+      { date: '2026-12-14', m_class_1_day: 5, m_class_2_day: 10, m_class_3_day: 10 },
+    ]);
+    const result = await runToolContract(getSolarActivity, {});
+    expect(fetchPaths).toHaveLength(7);
+    expect(fetchPaths.filter((path) => path === '/json/solar_probabilities.json')).toHaveLength(1);
+    expect(result.structuredContent).toMatchObject({
+      probabilities: [
+        { date: '2026-12-15T00:00:00.000Z', mClass1Day: 5, mClassProbability: 5 },
+        { date: '2026-12-16T00:00:00.000Z', mClass1Day: 10, mClassProbability: 10 },
+        { date: '2026-12-17T00:00:00.000Z', mClass1Day: 10, mClassProbability: 10 },
+      ],
+    });
+    expect(contentText(result).match(/M=\d+%/g)).toEqual(['M=5%', 'M=10%', 'M=10%']);
+  });
+
+  it.each([
+    { rows: [] },
+    { rows: [{ date: '2026-12-15' }] },
+    { rows: [{ date: '2026-12-16T00:00:00Z' }] },
+  ])('reports unavailable forecasts for $rows (#82)', async ({ rows }) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-15T03:35:00Z') });
+    bodies['/json/solar_probabilities.json'] = JSON.stringify(rows);
+    const result = await runToolContract(getSolarActivity, {});
+    expect(result.structuredContent).toMatchObject({ probabilities: [], polarCapAbsorption: null });
+    expect(contentText(result)).toContain('Unavailable (no forecast dated before today UTC)');
+    expect(contentText(result)).toContain('**Polar cap absorption (24-hour PCAF):** Unavailable');
+  });
+
+  const flags = ['green', 'Yellow', 'Red', 'In Progress', null, undefined];
+  it.each(flags)('reports one 24-hour PCAF on a stale forecast: %s (#79)', async (flag) => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-15T03:35:00Z') });
+    const stale = { date: '2026-12-10', m_class_1_day: 20, m_class_2_day: 20, m_class_3_day: 15 };
+    bodies['/json/solar_probabilities.json'] = JSON.stringify([
+      { date: '2026-12-15', polar_cap_absorption: 'today' },
+      { ...stale, polar_cap_absorption: flag },
+      { date: '2026-12-09', polar_cap_absorption: 'older' },
+    ]);
+    const result = await runToolContract(getSolarActivity, {});
+    expect(result.structuredContent).toMatchObject({
+      polarCapAbsorption: flag ?? null,
+      probabilities: [
+        { date: '2026-12-11T00:00:00.000Z', mClassProbability: 20 },
+        { date: '2026-12-12T00:00:00.000Z', mClassProbability: 20 },
+        { date: '2026-12-13T00:00:00.000Z', mClassProbability: 15 },
+      ],
+    });
+    const lines = contentText(result).split('\n');
+    expect(lines.filter((line) => line.includes('PCAF'))).toEqual([
+      `**Polar cap absorption (24-hour PCAF):** ${flag ?? 'Unavailable'}`,
+    ]);
+    expect(fetchPaths).toHaveLength(7);
+  });
+
   it('answers the issue #56 feeds with null S fields and null probabilities on both surfaces', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-11-30T00:00:00Z') });
     bodies[PROTON_PATH] = `[${[
       '{"time_tag":"2026-11-29T18:20:00Z","satellite":18,"flux":null,"energy":">=10 MeV"}',
       '{"time_tag":"2026-11-29T18:25:00Z","satellite":18,"flux":NaN,"energy":">=10 MeV"}',
@@ -1370,6 +1485,7 @@ describe('getSolarActivity replayed through the real service with missing upstre
     };
     expect(structured).toMatchObject({ latestProton: null, sScale: null, sScaleText: null });
     expect(structured.probabilities[0]).toMatchObject({
+      date: '2026-11-30T00:00:00.000Z',
       cClass1Day: null,
       cClassProbability: null,
       mClass1Day: 5,
@@ -1386,8 +1502,51 @@ describe('getSolarActivity replayed through the real service with missing upstre
     expect(text).toContain('**Radiation Storm:** Unavailable (no ≥10 MeV proton reading)');
     expect(text).not.toContain('No radiation storm');
     expect(text).not.toContain('S-scale');
-    expect(text).toContain('**2026-11-29T00:00:00.000Z:** C=unavailable | M=5% | X=1% | Proton=1%');
+    expect(text).toContain('**2026-11-30T00:00:00.000Z:** C=unavailable | M=5% | X=1% | Proton=1%');
     expect(text).toContain('Flare probability, following day: C=unavailable M=5% X=1% Proton=1%');
+  });
+
+  it('counts distinct usable electron slots and only the gaps between them', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-13T17:15:00Z') });
+    try {
+      const sample = (time: string, flux: number | null) => ({
+        time_tag: `2026-12-13T${time}Z`,
+        satellite: 19,
+        energy: '>=2 MeV',
+        flux,
+      });
+      bodies[ELECTRON_1D_PATH] = JSON.stringify([
+        sample('17:00:00', 0),
+        sample('16:15:00', 500),
+        sample('16:15:00.000', 1100),
+        sample('16:15:00', 1200),
+        sample('16:20:00', -9999),
+        sample('16:25:00', -1),
+        sample('16:30:00', null),
+        sample('16:35:00', 0),
+        sample('16:35:00', 1000),
+        sample('17:05:00', null),
+      ]);
+      const result = await runToolContract(getSolarActivity, { electron_hours: 1 });
+      expect(result.structuredContent).toMatchObject({
+        latestElectron: { fluxPfu: 0 },
+        electronWindow: {
+          observedMinutes: 15,
+          gapMinutes: 35,
+          firstReading: '2026-12-13T16:15:00.000Z',
+          lastReading: '2026-12-13T17:00:00Z',
+          maxPfu: 1200,
+          maxTime: '2026-12-13T16:15:00Z',
+          minutesAbove1000: 10,
+        },
+      });
+      const text = contentText(result);
+      expect(text).toContain('15 min observed, 35 min missing');
+      expect(text).toContain('2026-12-13T16:15:00.000Z to 2026-12-13T17:00:00Z');
+      expect(text).toContain('**≥1000 pfu:** 10 min');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('fetches exactly 7 feeds on default call and 7 feeds with electron_hours=168, reusing the single electron fetch (#68)', async () => {
@@ -1412,7 +1571,7 @@ describe('getSolarActivity replayed through the real service with missing upstre
       const defaultStructured = defaultResult.structuredContent as Record<string, unknown>;
       expect(defaultStructured.latestElectron).toEqual({
         timeTag: '2026-12-13T17:10:00Z',
-        fluxPfu: 1212.1,
+        fluxPfu: 1212,
         energy: '>=2 MeV',
         satellite: 19,
         alertThresholdPfu: 1000,
@@ -1420,7 +1579,7 @@ describe('getSolarActivity replayed through the real service with missing upstre
       expect('electronWindow' in defaultStructured).toBe(false);
       const defaultText = contentText(defaultResult);
       expect(defaultText).toContain('### Electron Flux (≥2 MeV)');
-      expect(defaultText).toContain('1212.1 pfu (alert threshold 1000 pfu)');
+      expect(defaultText).toContain('1212 pfu (alert threshold 1000 pfu)');
       expect(defaultText).not.toContain('Window Peak');
 
       // Now call with electron_hours=168: must fetch ONLY 7-day (not 1-day), still 7 total requests.
@@ -1443,12 +1602,16 @@ describe('getSolarActivity replayed through the real service with missing upstre
       const weekStructured = weekResult.structuredContent as Record<string, unknown>;
       expect(weekStructured.latestElectron).toEqual({
         timeTag: '2026-12-13T17:10:00Z',
-        fluxPfu: 1212.1,
+        fluxPfu: 1212,
         energy: '>=2 MeV',
         satellite: 19,
         alertThresholdPfu: 1000,
       });
       expect(weekStructured.electronWindow).toEqual({
+        observedMinutes: 20,
+        gapMinutes: 7225,
+        firstReading: '2026-12-08T16:30:00Z',
+        lastReading: '2026-12-13T17:10:00Z',
         maxPfu: 4681.1,
         maxTime: '2026-12-09T15:10:00Z',
         minutesAbove1000: 15,
@@ -1772,7 +1935,7 @@ describe('getSolarActivity flare source regions (#60)', () => {
     async ({ reason, guidance }) => {
       useSvc({
         getXrayFlares: vi.fn().mockResolvedValue(FLARES),
-        getSolarProbabilities: vi.fn().mockResolvedValue(mockProbabilities),
+        getSolarProbabilities: vi.fn().mockResolvedValue(mockForecast),
         getSolarRegions: vi.fn().mockResolvedValue([mockRegion]),
         getFlareSourceRegions: vi.fn().mockResolvedValue({ status: 'unavailable', reason }),
       });
@@ -1867,6 +2030,33 @@ describe('getSolarActivity electron flux (#68)', () => {
     vi.useRealTimers();
   });
 
+  it('keeps exact GOES thresholds on both surfaces', async () => {
+    useSvc({
+      getProtonFlux: vi.fn().mockResolvedValue([makeProtonReading(10)]),
+      getElectronFlux: vi
+        .fn()
+        .mockResolvedValue([makeElectronReading('2026-12-13T17:10:00Z', 1000)]),
+      getXrayFlux: vi.fn().mockResolvedValue([makeXrayReading(0, 1e-5)]),
+      getXrayFlares: vi
+        .fn()
+        .mockResolvedValue([makeFlare(0, { peakFluxWm2: 1e-5, maxClass: 'M1.0' })]),
+    });
+    const result = await runToolContract(getSolarActivity, { electron_hours: 168 });
+    expect(result.structuredContent).toMatchObject({
+      latestProton: { fluxPfu: 10, sScale: 1 },
+      latestElectron: { fluxPfu: 1000 },
+      electronWindow: { maxPfu: 1000, minutesAbove1000: 5 },
+      latestXray: { fluxWm2: '1.0e-5 W/m²', fluxWm2Value: 1e-5, flareClassFull: 'M1.0' },
+      recentFlares: [{ peakFluxWm2: 1e-5, rScale: 1 }],
+    });
+    const text = contentText(result);
+    expect(text).toContain('10 pfu | **S1**');
+    expect(text).toContain('1000 pfu (alert threshold 1000 pfu)');
+    expect(text).toContain('**≥1000 pfu:** 5 min');
+    expect(text).toContain('1.0e-5 W/m² (raw 0.00001)');
+    expect(text).toContain('0.00001 W/m² — **R1**');
+  });
+
   it('validates electron_hours as an optional integer in 1–168', () => {
     expect(getSolarActivity.input.parse({}).electron_hours).toBeUndefined();
     for (const valid of [1, 24, 25, 72, 73, 168]) {
@@ -1904,7 +2094,7 @@ describe('getSolarActivity electron flux (#68)', () => {
       const structured = result.structuredContent as Record<string, unknown>;
       expect(structured.latestElectron).toEqual({
         timeTag: '2026-12-13T17:10:00Z',
-        fluxPfu: 1212.1,
+        fluxPfu: 1212,
         energy: '>=2 MeV',
         satellite: 19,
         alertThresholdPfu: 1000,
@@ -1917,9 +2107,31 @@ describe('getSolarActivity electron flux (#68)', () => {
     },
   );
 
-  it('evaluates >=1000 threshold and peak on raw flux before 1-decimal rounding', async () => {
-    // 999.96 rounds to 1000.0 for display, yet is strictly below 1000 raw;
-    // 999.99 beats 999.96 on raw flux so its timestamp wins maxTime even though both round to 1000.
+  it.each([
+    [999.96, 999.9, 0],
+    [999.9999999999999, 999.9, 0],
+    [1000.04, 1000, 5],
+    [0.09999999999999999, 0, 0],
+    [0.1, 0.1, 0],
+  ])('displays %s pfu as %s with %s minutes above threshold', async (raw, displayed, minutes) => {
+    useSvc({
+      getElectronFlux: vi
+        .fn()
+        .mockResolvedValue([makeElectronReading('2026-12-13T17:10:00Z', raw)]),
+    });
+    const result = await runToolContract(getSolarActivity, { electron_hours: 1 });
+    expect(result.structuredContent).toMatchObject({
+      latestElectron: { fluxPfu: displayed },
+      electronWindow: { maxPfu: displayed, minutesAbove1000: minutes },
+    });
+    const text = contentText(result);
+    expect(text).toContain(`**Flux:** ${displayed} pfu`);
+    expect(text).toContain(`**Window Peak:** ${displayed} pfu`);
+    expect(text).toContain(`**≥1000 pfu:** ${minutes} min`);
+  });
+
+  it('evaluates >=1000 threshold and peak on raw flux before truncation', async () => {
+    // 999.99 beats 999.96 even though both display as 999.9.
     useSvc({
       getElectronFlux: vi
         .fn()
@@ -1944,20 +2156,24 @@ describe('getSolarActivity electron flux (#68)', () => {
       alertThresholdPfu: 1000,
     });
     expect(structured.electronWindow).toEqual({
-      maxPfu: 1000,
+      observedMinutes: 15,
+      gapMinutes: 0,
+      firstReading: '2026-12-13T16:55:00Z',
+      lastReading: '2026-12-13T17:05:00Z',
+      maxPfu: 999.9,
       maxTime: '2026-12-13T17:00:00Z',
       minutesAbove1000: 0,
       firstAbove1000: null,
       lastAbove1000: null,
     });
     const text = contentText(result);
-    expect(text).toContain('**Window Peak:** 1000 pfu at 2026-12-13T17:00:00Z');
+    expect(text).toContain('**Window Peak:** 999.9 pfu at 2026-12-13T17:00:00Z');
     expect(text).toContain('**≥1000 pfu:** 0 min (none ≥1000 pfu)');
     expect(text).not.toMatch(/null|undefined|NaN/);
   });
 
   it('counts an exact 1000 pfu reading and does not bridge feed gaps', async () => {
-    // Three above-threshold readings split across a 25-minute gap -> 3 * 5 = 15 min, never 35 min.
+    // The 25-minute jump skips four slots. Three qualifying readings count for 15 minutes.
     useSvc({
       getElectronFlux: vi
         .fn()
@@ -1973,6 +2189,10 @@ describe('getSolarActivity electron flux (#68)', () => {
     expect(result.isError).toBeFalsy();
     const structured = result.structuredContent as { electronWindow: Record<string, unknown> };
     expect(structured.electronWindow).toEqual({
+      observedMinutes: 20,
+      gapMinutes: 20,
+      firstReading: '2026-12-13T16:25:00Z',
+      lastReading: '2026-12-13T17:00:00Z',
       maxPfu: 4647.5,
       maxTime: '2026-12-13T17:00:00Z',
       minutesAbove1000: 15,
@@ -2000,6 +2220,10 @@ describe('getSolarActivity electron flux (#68)', () => {
         alertThresholdPfu: 1000,
       },
       electronWindow: {
+        observedMinutes: 5,
+        gapMinutes: 0,
+        firstReading: '2026-12-13T17:10:00Z',
+        lastReading: '2026-12-13T17:10:00Z',
         maxPfu: 0,
         maxTime: '2026-12-13T17:10:00Z',
         minutesAbove1000: 0,
@@ -2010,6 +2234,8 @@ describe('getSolarActivity electron flux (#68)', () => {
     const text = contentText(result);
     expect(text).toContain('**Flux:** 0 pfu (alert threshold 1000 pfu)');
     expect(text).toContain('**Window Peak:** 0 pfu at 2026-12-13T17:10:00Z');
+    expect(text).toContain('5 min observed, 0 min missing');
+    expect(text).toContain('none ≥1000 pfu');
     expect(text).not.toMatch(/null|undefined|NaN/);
   });
 
@@ -2021,6 +2247,10 @@ describe('getSolarActivity electron flux (#68)', () => {
     expect(result.structuredContent).toMatchObject({
       latestElectron: null,
       electronWindow: {
+        observedMinutes: 0,
+        gapMinutes: 0,
+        firstReading: null,
+        lastReading: null,
         maxPfu: null,
         maxTime: null,
         minutesAbove1000: 0,
@@ -2032,8 +2262,10 @@ describe('getSolarActivity electron flux (#68)', () => {
     expect(text).toContain('### Electron Flux (≥2 MeV)');
     expect(text).toContain('Unavailable (no ≥2 MeV electron reading)');
     expect(text).toContain(
-      '**Window Peak:** none (no readings in window) | **≥1000 pfu:** 0 min (none ≥1000 pfu)',
+      '**Window Peak:** none (no readings in window) | **≥1000 pfu:** 0 min (no readings available)',
     );
+    expect(text).toContain('0 min observed, 0 min missing');
+    expect(text).not.toContain('none ≥1000 pfu');
     expect(text).not.toMatch(/null|undefined|NaN/);
   });
 
@@ -2054,6 +2286,10 @@ describe('getSolarActivity electron flux (#68)', () => {
         alertThresholdPfu: 1000,
       },
       electronWindow: {
+        observedMinutes: 0,
+        gapMinutes: 0,
+        firstReading: null,
+        lastReading: null,
         maxPfu: null,
         maxTime: null,
         minutesAbove1000: 0,
@@ -2064,6 +2300,7 @@ describe('getSolarActivity electron flux (#68)', () => {
     const text = contentText(result);
     expect(text).toContain('**Flux:** 2500 pfu (alert threshold 1000 pfu)');
     expect(text).toContain('**Window Peak:** none (no readings in window)');
+    expect(text).not.toContain('none ≥1000 pfu');
     expect(text).not.toMatch(/null|undefined|NaN/);
   });
 

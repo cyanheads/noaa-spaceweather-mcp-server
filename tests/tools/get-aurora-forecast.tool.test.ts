@@ -6,7 +6,7 @@
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AuroraForecastData } from '@/services/space-weather/types.js';
 
 // Partial mock: stub the service accessor but keep the real aurora band table, which
@@ -26,6 +26,9 @@ import { solarElevationDeg } from '@/services/space-weather/solar-position.js';
 import { getSpaceWeatherService } from '@/services/space-weather/space-weather-service.js';
 
 const mockGetSpaceWeatherService = vi.mocked(getSpaceWeatherService);
+
+beforeEach(() => vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-06-04T08:00:00Z') }));
+afterEach(() => vi.useRealTimers());
 
 /**
  * Build a minimal OVATION grid with a handful of points. Includes high-aurora
@@ -427,6 +430,7 @@ describe('getAuroraForecast ladder output in full darkness', () => {
       meta: { observationTime: forecastTime, forecastTime },
       grid: [{ latitude: Math.round(lat), longitude: Math.round(lon), auroraPercent }],
     };
+    vi.setSystemTime(new Date(forecastTime));
     const svc = { getAuroraForecast: vi.fn().mockResolvedValue(grid) };
     mockGetSpaceWeatherService.mockReturnValue(svc as never);
 
@@ -493,6 +497,7 @@ describe('getAuroraForecast antimeridian wrap (#28)', () => {
 
 /** Run a local lookup against `grid` and return the lookup payload. */
 async function localLookupFor(grid: AuroraForecastData, latitude: number, longitude: number) {
+  vi.setSystemTime(new Date(grid.meta.forecastTime));
   const svc = { getAuroraForecast: vi.fn().mockResolvedValue(grid) };
   mockGetSpaceWeatherService.mockReturnValue(svc as never);
   const ctx = createMockContext({ errors: getAuroraForecast.errors });
@@ -517,6 +522,65 @@ function gridOf(
 }
 
 const DAYLIGHT_VERDICT = /^not visible — daylight at the forecast time/i;
+
+describe('OVATION freshness', () => {
+  async function forecast(time: string, local = true) {
+    vi.setSystemTime(new Date('2026-12-15T02:38:00Z'));
+    mockGetSpaceWeatherService.mockReturnValue({
+      getAuroraForecast: vi.fn().mockResolvedValue(gridOf(time, [[65, -148, 80]])),
+    } as never);
+    return runToolContract(getAuroraForecast, local ? { latitude: 64.8, longitude: -147.88 } : {});
+  }
+  it.each([
+    '2026-12-15T02:08:00Z',
+    '2026-12-15T02:08:00',
+    '2026-12-15 02:08:00',
+    '2026-12-14T18:08:00-08:00',
+  ])('uses UTC at the inclusive 30-minute boundary for %s', async (time) => {
+    const response = await forecast(time);
+    expect(response.structuredContent).not.toHaveProperty('notice');
+    expect(response.structuredContent).toMatchObject({
+      localLookup: {
+        sunElevationDeg: -11.2,
+        verdict: expect.stringContaining('aurora possible now'),
+      },
+    });
+  });
+  it('retains the historical geometry and withholds advice after expiry', async () => {
+    const time = '2026-12-14T02:00:00Z';
+    const response = await forecast(time);
+    expect(response.structuredContent).toMatchObject({
+      notice: expect.stringContaining('expired'),
+      localLookup: {
+        auroraPercent: 80,
+        sunElevationDeg: -10.5,
+        darkness: 'nautical_twilight',
+        verdict: expect.stringContaining(time),
+      },
+    });
+    expect(response.content).toMatchObject([
+      { text: expect.stringContaining('Forecast expired') },
+      { text: expect.stringContaining('expired') },
+    ]);
+    expect(JSON.stringify(response)).not.toContain('possible now');
+  });
+  it('warns on a global lookup a millisecond past grace', async () => {
+    const response = await forecast('2026-12-15T02:07:59.999Z', false);
+    expect(response.structuredContent).toMatchObject({
+      localLookup: null,
+      notice: expect.stringContaining('expired'),
+    });
+  });
+  it.each(['', 'bad', '2026-02-30T02:00:00Z'])('cannot date the forecast with %j', async (time) => {
+    const global = await forecast(time, false);
+    expect(global.structuredContent).toMatchObject({
+      topAuroraPercent: 80,
+      notice: expect.stringContaining('unknown'),
+    });
+    const local = await forecast(time);
+    expect(local.structuredContent).toMatchObject({ error: { data: { reason: 'feed_moved' } } });
+  });
+});
 const TWILIGHT_CAVEAT = 'only bright aurora will show';
 
 /** Seattle's Sep 22–23 evening: the sun sets ~02:07Z and passes −18° by ~03:50Z. */

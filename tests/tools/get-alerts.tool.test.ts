@@ -43,6 +43,8 @@ function makeAlert(overrides: Partial<SpaceWeatherAlert> = {}): SpaceWeatherAler
     issueDatetime: '2026-06-04T12:00:00Z',
     message: 'Geomagnetic K-index of 4 expected.',
     phenomenon: 'Geomagnetic',
+    thresholdReachedAt: null,
+    predictedDays: [],
     validFrom: '2026-06-04T12:00:00Z',
     // Default to a still-in-force window so active_only tests that don't target
     // validTo aren't dropped by the elapsed-validity filter (regression #12).
@@ -264,7 +266,7 @@ describe('alert continuation chains', () => {
   });
 });
 
-describe('warning extension chains (#53)', () => {
+describe('SWPC feed replays', () => {
   type ServiceModule = typeof import('@/services/space-weather/space-weather-service.js');
 
   /**
@@ -548,6 +550,139 @@ describe('warning extension chains (#53)', () => {
       const result = await runToolContract(getAlerts, {});
       expect(result.structuredContent).toMatchObject({ totalCount: 1 + targets.length });
       expect(result.structuredContent).not.toHaveProperty('exclusions');
+    });
+  });
+
+  describe('Watch outlook and threshold crossings (#80)', () => {
+    const watch = (days: string): RawAlertRecord => ({
+      product_id: 'A20F',
+      issue_datetime: '2026-12-01 15:20:00',
+      message: `Space Weather Message Code: WATA20\r\nSerial Number: 1141\r\nWATCH: Geomagnetic Storm Category G1 Predicted\nHighest Storm Level Predicted by Day:\n${days}`,
+    });
+
+    it.each([
+      'Dec ???: G1 ',
+      'Dec 123: G1\n',
+      '??: G1 ',
+      'Dec XX: G1\n',
+      'Dec N/A: G1 ',
+      '??? ??: G1 ',
+    ])('keeps later Watch days in force after an unreadable date %j', async (prefix) => {
+      const days = `${prefix}Dec 03: None Dec 04: G2\nPotential Impacts: Dec 05: G5\nDec 06: G3`;
+      replay([watch(days)], '2026-12-04T00:00:00Z');
+      const result = await runToolContract(getAlerts, {});
+      expect(result.structuredContent).toMatchObject({
+        alerts: [
+          {
+            predictedDays: [
+              { date: '2026-12-03', level: 'None' },
+              { date: '2026-12-04', level: 'G2' },
+            ],
+            validTo: '2026-12-05T00:00:00Z',
+          },
+        ],
+      });
+      expect(contentText(result)).toContain('**Predicted days:** 2026-12-03 None | 2026-12-04 G2');
+    });
+
+    it('ends the outlook at a prose field even when its last word is short', async () => {
+      replay([watch('Dec 02: G1\nIssued at: Dec 03: G5')], '2026-12-02T01:00:00Z');
+      const result = await runToolContract(getAlerts, {});
+      expect(result.structuredContent).toMatchObject({
+        alerts: [{ validTo: '2026-12-03T00:00:00Z' }],
+      });
+      expect(contentText(result)).toContain('**Valid To:** 2026-12-03T00:00:00Z');
+    });
+
+    it('accepts a level immediately after the day separator', async () => {
+      replay([watch('Dec 02:G1 Dec 03:None')], '2026-12-02T01:00:00Z');
+      const result = await runToolContract(getAlerts, {});
+      expect(result.structuredContent).toMatchObject({
+        alerts: [{ validTo: '2026-12-03T00:00:00Z' }],
+      });
+      expect(contentText(result)).toContain('**Predicted days:** 2026-12-02 G1 | 2026-12-03 None');
+    });
+
+    it('keeps a quiet trailing day in the message without extending the storm window', async () => {
+      const days = 'Dec 02:  G1 (Minor)   Dec 03:  None (Below G1)';
+      replay([watch(days)], '2026-12-03T00:00:01Z');
+      const active = await runToolContract(getAlerts, {});
+      expect(active.structuredContent).toMatchObject({
+        alerts: [],
+        exclusions: { validityElapsed: 1 },
+      });
+      expect(contentText(active)).toContain('**Excluded:** 1 validityElapsed');
+      const history = await runToolContract(getAlerts, { active_only: false });
+      expect(history.structuredContent).toMatchObject({
+        alerts: [{ validTo: '2026-12-03T00:00:00Z', message: expect.stringContaining(days) }],
+      });
+      expect(contentText(history)).toContain('**Valid To:** 2026-12-03T00:00:00Z');
+    });
+
+    it('expires after the last known storm and preserves unknown and quiet days in history', async () => {
+      replay(
+        [watch('Dec 02: G1 (Minor) Dec 03: ??? Dec 04: None (Below G1)')],
+        '2026-12-03T00:00:01Z',
+      );
+      const active = await runToolContract(getAlerts, {});
+      expect(active.structuredContent).toMatchObject({
+        alerts: [],
+        exclusions: { validityElapsed: 1 },
+      });
+      expect(contentText(active)).toContain('**Excluded:** 1 validityElapsed');
+      const history = await runToolContract(getAlerts, { active_only: false, max_age_hours: 720 });
+      expect(history.structuredContent).toMatchObject({
+        alerts: [
+          {
+            thresholdReachedAt: null,
+            predictedDays: [
+              { date: '2026-12-02', level: 'G1' },
+              { date: '2026-12-03', level: null },
+              { date: '2026-12-04', level: 'None' },
+            ],
+            validTo: '2026-12-03T00:00:00Z',
+          },
+        ],
+      });
+      expect(contentText(history)).toContain(
+        '**Predicted days:** 2026-12-02 G1 | 2026-12-03 unknown | 2026-12-04 None',
+      );
+    });
+
+    it('exposes only each record’s own crossing, even across an electron continuation', async () => {
+      replay(
+        [
+          {
+            product_id: 'EF3A',
+            issue_datetime: '2026-11-29 13:38:38.850',
+            message:
+              'Space Weather Message Code: ALTEF3\nSerial Number: 3779\nALERT: Electron flux\nThreshold Reached: 2026 Nov 29 1320 UTC',
+          },
+          {
+            product_id: 'EF3A',
+            issue_datetime: '2026-11-30 09:32:00',
+            message:
+              'Space Weather Message Code: ALTEF3\nSerial Number: 3780\nCONTINUED ALERT: Electron flux\nContinuation of Serial Number: 3779\nBegin Time: 2026 Nov 29 1320 UTC',
+          },
+        ],
+        '2026-11-30T10:00:00Z',
+      );
+      const history = await runToolContract(getAlerts, { active_only: false });
+      expect(history.structuredContent).toMatchObject({
+        alerts: [
+          { thresholdReachedAt: '2026-11-29T13:20:00Z', predictedDays: [], validTo: null },
+          { thresholdReachedAt: null, validFrom: '2026-11-29T13:20:00Z', predictedDays: [] },
+        ],
+      });
+      expect(contentText(history)).toContain('**Threshold reached:** 2026-11-29T13:20:00Z');
+      const active = await runToolContract(getAlerts, {});
+      expect(active.structuredContent).toMatchObject({
+        alerts: [{ serialNumber: '3780', thresholdReachedAt: null }],
+        exclusions: { continued: 1 },
+      });
+      expect(contentText(active)).not.toContain('**Threshold reached:** 2026-11-29');
+      expect(contentText(active)).toContain('**Threshold reached:** unknown');
+      expect(contentText(active)).toContain('**Predicted days:** []');
     });
   });
 
@@ -1497,6 +1632,8 @@ describe('getAlerts', () => {
           serialNumber: '2249',
           phenomenon: 'Geomagnetic',
           issueDatetime: '2026-06-04T12:00:00Z',
+          predictedDays: [],
+          thresholdReachedAt: null,
           validFrom: '2026-06-04T12:00:00Z',
           validTo: '2026-06-04T23:59:00Z',
           message: 'K-index of 5 expected.',
@@ -1536,6 +1673,8 @@ describe('getAlerts', () => {
           serialNumber: null,
           phenomenon: 'Space Weather',
           issueDatetime: '2026-07-07T05:06:59Z',
+          predictedDays: [],
+          thresholdReachedAt: null,
           validFrom: null,
           validTo: null,
           message: 'CANCEL ALERT: Electron 2MeV Integral Flux exceeded 1000pfu',

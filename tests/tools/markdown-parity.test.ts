@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { getAlerts } from '@/mcp-server/tools/definitions/get-alerts.tool.js';
 import { getAuroraForecast } from '@/mcp-server/tools/definitions/get-aurora-forecast.tool.js';
 import { getConditions } from '@/mcp-server/tools/definitions/get-conditions.tool.js';
+import { getHfAbsorption } from '@/mcp-server/tools/definitions/get-hf-absorption.tool.js';
 import { getKpIndex } from '@/mcp-server/tools/definitions/get-kp-index.tool.js';
 import { getSolarActivity } from '@/mcp-server/tools/definitions/get-solar-activity.tool.js';
 import { getSolarWind } from '@/mcp-server/tools/definitions/get-solar-wind.tool.js';
@@ -56,14 +57,41 @@ function assertLiteral(
 }
 
 describe('upstream text renders literally under CommonMark', () => {
-  it.each([getSolarActivity, getSolarWind, getKpIndex, getConditions])(
-    'preserves raw notice text for $name',
-    (definition) => {
-      const render = definition.enrichmentTrailer!.notice!.render!;
-      const output = { notice: multiline };
-      assertLiteral(output, () => [{ type: 'text', text: render(multiline) }], [multiline]);
-    },
-  );
+  it.each([
+    getSolarActivity,
+    getSolarWind,
+    getKpIndex,
+    getConditions,
+    getHfAbsorption,
+    getAuroraForecast,
+  ])('preserves raw notice text for $name', (definition) => {
+    const render = definition.enrichmentTrailer!.notice!.render!;
+    const output = { notice: multiline };
+    assertLiteral(output, () => [{ type: 'text', text: render(multiline) }], [multiline]);
+  });
+
+  it('keeps D-RAP recovery, messages and warnings literal', () => {
+    const output = getHfAbsorption.output.parse({
+      requestedLatitude: 0,
+      requestedLongitude: 0,
+      gridLatitude: 1,
+      gridLongitude: -2,
+      frequencyMHz: 1.5,
+      validTime: '2026-12-15T11:52:00Z',
+      recoveryTime: `Estimate ${text}`,
+      xrayMessage: `X message ${text}`,
+      xrayWarning: `X warning ${text}`,
+      protonMessage: `P message ${text}`,
+      protonWarning: `P warning ${text}`,
+    });
+    assertLiteral(
+      output,
+      () => getHfAbsorption.format!(output),
+      ['Estimate', 'X message', 'X warning', 'P message', 'P warning'].map(
+        (label) => `${label} ${text}`,
+      ),
+    );
+  });
 
   it('preserves alert metadata and a multiline message containing a fence', () => {
     const output = getAlerts.output.parse({
@@ -80,6 +108,8 @@ describe('upstream text renders literally under CommonMark', () => {
           issueDatetime: text,
           validFrom: text,
           validTo: text,
+          thresholdReachedAt: '2026-10-24T22:15:00Z',
+          predictedDays: [{ date: '2026-10-25', level: 'None' }],
           message: multiline,
         },
       ],
@@ -225,6 +255,7 @@ describe('upstream text renders literally under CommonMark', () => {
         reportingSchedule: `Report ${text}`,
       },
       probabilities: [],
+      polarCapAbsorption: `Polar ${text}`,
       latestProton: { timeTag: text, fluxPfu: 10, sScale: 1, energy: `Energy ${text}` },
       latestElectron: {
         timeTag: `ElectronTime ${text}`,
@@ -234,6 +265,10 @@ describe('upstream text renders literally under CommonMark', () => {
         alertThresholdPfu: 1000,
       },
       electronWindow: {
+        firstReading: `FirstReading ${text}`,
+        lastReading: `LastReading ${text}`,
+        observedMinutes: 15,
+        gapMinutes: 5,
         maxPfu: 4681.1,
         maxTime: `MaxTime ${text}`,
         minutesAbove1000: 15,
@@ -267,6 +302,9 @@ describe('upstream text renders literally under CommonMark', () => {
     assertLiteral(output, () => getSolarActivity.format!(output), [
       `Peak ${text}`,
       `Report ${text}`,
+      `Polar ${text}`,
+      `FirstReading ${text}`,
+      `LastReading ${text}`,
       `Energy ${text}`,
       `ElectronTime ${text}`,
       `Electron ${text}`,
@@ -304,6 +342,9 @@ describe('upstream text renders literally under CommonMark', () => {
       bzMinInWindow: -3,
       bzMinTimeTag: null,
       bzSouthMinutesInWindow: 1,
+      bzMinutesInWindow: 1,
+      plasmaWindowStart: `Plasma start ${text}`,
+      magWindowStart: `Mag start ${text}`,
       speedMaxInWindow: 400,
       speedMaxTimeTag: null,
       densityMaxInWindow: 1,
@@ -315,6 +356,8 @@ describe('upstream text renders literally under CommonMark', () => {
     assertLiteral(output, () => getSolarWind.format!(output), [
       `Plasma heading line\n${text}`,
       `Mag ${text}`,
+      `Plasma start ${text}`,
+      `Mag start ${text}`,
     ]);
   });
 });

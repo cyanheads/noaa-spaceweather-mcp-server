@@ -111,6 +111,60 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe('Observed Kp window coverage (#76)', () => {
+  it('reports each run once from an exact cutoff through the penultimate completed bin', async () => {
+    vi.setSystemTime(new Date('2026-11-29T15:00:00Z'));
+    serve(
+      JSON.stringify([
+        { time_tag: '2026-11-28T18:00:00', Kp: null },
+        { time_tag: '2026-11-29T03:00:00', Kp: 0 },
+      ]),
+    );
+    const result = await runToolContract(getKpIndex, {});
+    const expected =
+      'Missing observed Kp bin starts (UTC): 2026-11-28T15:00:00Z, 2026-11-28T21:00:00Z to 2026-11-29T00:00:00Z, 2026-11-29T06:00:00Z to 2026-11-29T09:00:00Z.';
+    expect(structured(result)).toMatchObject({
+      notice: expected,
+      observedCount: 1,
+      kpUnavailableBins: ['2026-11-28T18:00:00Z'],
+    });
+    expect(
+      result.content?.flatMap((b) =>
+        b.type === 'text' ? b.text.split('\n').filter((line) => line.startsWith('>')) : [],
+      ),
+    ).toEqual([`> ${expected}`]);
+  });
+
+  it('reports the whole eligible window once when JSON is empty and daily failed', async () => {
+    serve('[]', '[]', { [DAILY_INDICES_PATH]: ':Product: DGD\n# empty\n' });
+    const result = await runToolContract(getKpIndex, { window_days: 30 });
+    const notice = structured(result).notice;
+    expect(notice).toContain('Retrying will not help');
+    expect(notice).toContain('2026-10-30T18:00:00Z to 2026-11-29T09:00:00Z');
+    expect(structured(result).kpUnavailableBins).toEqual([]);
+  });
+
+  it('allows the last completed bin to lag and counts a value-less row as present', async () => {
+    serve(
+      JSON.stringify([
+        { time_tag: '2026-11-28T18:00:00', Kp: 0 },
+        { time_tag: '2026-11-28T21:00:00', Kp: 1 },
+        { time_tag: '2026-11-29T00:00:00', Kp: null },
+        { time_tag: '2026-11-29T03:00:00', Kp: 2 },
+        { time_tag: '2026-11-29T06:00:00', Kp: 1 },
+        { time_tag: '2026-11-29T09:00:00', Kp: 0 },
+      ]),
+    );
+    const result = await runToolContract(getKpIndex, {});
+    expect(structured(result)).toMatchObject({
+      observedCount: 5,
+      currentKp: 0,
+      kpUnavailableBins: ['2026-11-29T00:00:00Z'],
+    });
+    expect(structured(result).notice).toBeUndefined();
+  });
+});
+
 describe('Kp bins without a value (#55)', () => {
   it('reports an empty observed feed as an unavailable headline on both tools', async () => {
     serve('[]');
@@ -289,6 +343,9 @@ describe('Kp bins without a value (#55)', () => {
     const data = structured(kp);
 
     expect(data.kpUnavailableBins).toEqual(['2026-11-19T06:00:00Z']);
+    expect(data.notice).toBe(
+      'Missing observed Kp bin starts (UTC): 2026-10-30T18:00:00Z to 2026-11-18T21:00:00Z, 2026-11-20T00:00:00Z to 2026-11-28T21:00:00Z.',
+    );
     // Today's trailing -1.00 bins (15:00/18:00/21:00Z) must NOT appear in kpUnavailableBins or observed.
     expect(data.kpUnavailableBins).not.toContain('2026-11-29T15:00:00Z');
     expect(data.kpUnavailableBins).not.toContain('2026-11-29T18:00:00Z');

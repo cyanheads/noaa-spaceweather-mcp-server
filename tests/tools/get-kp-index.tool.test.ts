@@ -672,7 +672,9 @@ describe('getKpIndex 27-day outlook (#67) & extended 30-day history (#69) & 1-mi
     const combined = noticeSpy.mock.calls[0]?.[0] ?? '';
     expect(combined).toContain('Provisional 1-minute estimated Kp is unavailable');
     expect(combined).toContain('Retry in 30–60 seconds');
-    expect(combined).toContain('2026-11-13 to 2026-12-06 UTC');
+    expect(combined).toContain(
+      '2026-11-13T18:00:00Z to 2026-12-05T21:00:00Z, 2026-12-06T03:00:00Z to 2026-12-13T09:00:00Z',
+    );
     expect(combined).toContain('Retrying will not help');
   });
 });

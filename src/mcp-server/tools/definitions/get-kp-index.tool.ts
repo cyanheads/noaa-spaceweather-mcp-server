@@ -67,25 +67,27 @@ const KpOutlookSchema = z
   })
   .describe('Weekly 27-day daily outlook.');
 
-/** Notice text for a failed daily geomagnetic indices feed, naming the uncovered UTC range. */
-function dailyIndicesNotice(
-  reason: FeedFailureReason,
-  cutoffMs: number,
-  earliestJsonTimeTag: string | undefined,
-  nowMs: number,
-): string {
-  const startDate = new Date(cutoffMs).toISOString().slice(0, 10);
-  const endDate =
-    earliestJsonTimeTag && Date.parse(earliestJsonTimeTag) > cutoffMs
-      ? earliestJsonTimeTag.slice(0, 10)
-      : earliestJsonTimeTag
-        ? null
-        : new Date(nowMs).toISOString().slice(0, 10);
-  const range = endDate ? `${startDate} to ${endDate} UTC` : `from ${startDate} UTC`;
+/** Daily failures explain the source. Only the merged window can establish which starts are missing. */
+function dailyIndicesNotice(reason: FeedFailureReason): string {
   if (reason === 'feed_moved') {
-    return `Extended Kp history (${range}) is unavailable: SWPC's daily geomagnetic indices feed no longer answers at its path or in its documented shape; showing the ~7-day JSON feed only. Retrying will not help.`;
+    return `Extended Kp history is unavailable: SWPC's daily geomagnetic indices feed no longer answers at its path or in its documented shape; showing the ~7-day JSON feed only. Retrying will not help.`;
   }
-  return `Extended Kp history (${range}) is unavailable: SWPC's daily geomagnetic indices feed failed or timed out; showing the ~7-day JSON feed only. Retry in 30–60 seconds.`;
+  return `Extended Kp history is unavailable: SWPC's daily geomagnetic indices feed failed or timed out; showing the ~7-day JSON feed only. Retry in 30–60 seconds.`;
+}
+
+/** Compare UTC bin starts, allowing the most recently completed bin time to publish. */
+function missingKpRuns(present: ReadonlySet<number>, cutoffMs: number, nowMs: number): string[] {
+  const first = Math.ceil(cutoffMs / THREE_HOURS_MS) * THREE_HOURS_MS;
+  const last = (Math.floor(nowMs / THREE_HOURS_MS) - 2) * THREE_HOURS_MS;
+  const tag = (ms: number) => new Date(ms).toISOString().replace('.000Z', 'Z');
+  const runs: string[] = [];
+  for (let start = first; start <= last; start += THREE_HOURS_MS) {
+    if (present.has(start)) continue;
+    const from = start;
+    while (start < last && !present.has(start + THREE_HOURS_MS)) start += THREE_HOURS_MS;
+    runs.push(start === from ? tag(from) : `${tag(from)} to ${tag(start)}`);
+  }
+  return runs;
 }
 
 export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
@@ -100,7 +102,7 @@ export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
       .max(30)
       .default(1)
       .describe(
-        'Number of past days of observed Kp to return (1–30, default 1). Windows >7 days also read SWPC daily geomagnetic indices.',
+        'Observed Kp lookback (1–30 days, default 1). Windows over 7 days add SWPC daily geomagnetic indices, which may miss part of the first day.',
       ),
     include_outlook: z
       .boolean()
@@ -154,7 +156,9 @@ export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
     notice: z
       .string()
       .optional()
-      .describe('Set when provisional 1-min Kp or >7-day daily Kp history is unavailable.'),
+      .describe(
+        'Missing 3-hour starts (one completed bin allowed for lag) or unavailable 1-min Kp or daily indices.',
+      ),
   },
 
   enrichmentTrailer: {
@@ -173,11 +177,11 @@ export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
     {
       reason: 'feed_moved',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403), a 501, or a redirect the client cannot follow; or the 27-day outlook product has no valid forecast rows. Fails in one attempt.',
+      when: 'Permanent SWPC 4xx (e.g. 404, 410, 401, 403), 501, redirect the client cannot follow, or malformed required JSON product (wrong shape or no usable rows in a nonempty array). The 27-day outlook can also lack valid forecast rows. Fails in one attempt.',
       retryable: false,
       thrownBy: 'service',
       recovery:
-        'Retrying will not help — the SWPC feed path no longer resolves or no longer has the expected shape; the feed URL needs updating against SWPC current inventory.',
+        'Retrying will not help. Check the feed path and product format against the current SWPC inventory.',
     },
   ],
 
@@ -232,14 +236,24 @@ export const getKpIndex = tool('noaa_spaceweather_get_kp_index', {
           );
         }
       } else {
-        notices.push(dailyIndicesNotice(dailyIndices.reason, cutoffMs, earliestJsonTimeTag, nowMs));
+        notices.push(dailyIndicesNotice(dailyIndices.reason));
       }
     }
 
+    const inWindow: KpObservation[] = [];
+    const present = new Set<number>();
+    for (const bin of allObs) {
+      const startMs = Date.parse(bin.timeTag);
+      if (startMs >= cutoffMs) {
+        inWindow.push(bin);
+        present.add(startMs);
+      }
+    }
+    const gaps = missingKpRuns(present, cutoffMs, nowMs);
+    if (gaps.length) notices.push(`Missing observed Kp bin starts (UTC): ${gaps.join(', ')}.`);
     // One call — the notice field is last-wins, so a second would clobber the first.
     if (notices.length > 0) ctx.enrich.notice(notices.join(' '));
 
-    const inWindow = allObs.filter((r) => Date.parse(r.timeTag) >= cutoffMs);
     const { headline, measured } = kpHeadline(inWindow);
 
     // Filter forecast to forward-looking entries only — the SWPC feed embeds historical

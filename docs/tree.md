@@ -1,6 +1,6 @@
 # noaa-spaceweather-mcp-server - Directory Structure
 
-Generated on: 2026-12-13 17:45:02
+Generated on: 2026-12-15 12:02:41
 
 ```text
 noaa-spaceweather-mcp-server/
@@ -155,15 +155,19 @@ noaa-spaceweather-mcp-server/
 │   │           ├── get-alerts.tool.ts
 │   │           ├── get-aurora-forecast.tool.ts
 │   │           ├── get-conditions.tool.ts
+│   │           ├── get-hf-absorption.tool.ts
 │   │           ├── get-kp-index.tool.ts
 │   │           ├── get-solar-activity.tool.ts
 │   │           ├── get-solar-wind.tool.ts
 │   │           └── index.ts
 │   ├── services/
 │   │   └── space-weather/
+│   │       ├── drap-point.ts
 │   │       ├── kp-headline.ts
+│   │       ├── longitude-delta.ts
 │   │       ├── solar-position.ts
 │   │       ├── space-weather-service.ts
+│   │       ├── swpc-products.ts
 │   │       └── types.ts
 │   └── index.ts
 ├── tests/
@@ -190,6 +194,7 @@ noaa-spaceweather-mcp-server/
 │       ├── get-alerts.tool.test.ts
 │       ├── get-aurora-forecast.tool.test.ts
 │       ├── get-conditions.tool.test.ts
+│       ├── get-hf-absorption.tool.test.ts
 │       ├── get-kp-index.tool.test.ts
 │       ├── get-solar-activity.tool.test.ts
 │       ├── get-solar-wind.tool.test.ts

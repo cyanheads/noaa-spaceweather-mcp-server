@@ -16,9 +16,9 @@ import type {
 
 /**
  * The A-class decade — the lowest SWPC names, and the fallback for a reading that
- * reaches no floor at all. {@link classifyFlare} keeps calling such a reading "A",
+ * reaches no floor at all. `flareClass` keeps calling such a reading "A",
  * the weakest letter it has and the value that field has always carried;
- * {@link classifyFlareWithMagnitude} reports no class for it, because the scheme
+ * `flareClassFull` reports no class for it, because the scheme
  * has none below A1.0.
  */
 const A_DECADE = ['A', 1e-8] as const;
@@ -32,44 +32,39 @@ const FLARE_DECADES: readonly (readonly [letter: string, floor: number])[] = [
   A_DECADE,
 ];
 
-/** The decade a flux reading sits in — its class letter and that class's floor. */
-function flareDecade(fluxWm2: number): readonly [letter: string, floor: number] {
-  return FLARE_DECADES.find(([, floor]) => fluxWm2 >= floor) ?? A_DECADE;
-}
-
-/** Classify X-ray flux to flare class letter. */
-function classifyFlare(fluxWm2: number): string {
-  return flareDecade(fluxWm2)[0];
-}
-
 /**
- * Flare class with magnitude, e.g. "M5.2", matching how SWPC writes the classes it
- * publishes on the flare feed — the same flare would otherwise be reported two ways
- * in one response.
- *
- * SWPC **truncates** the decade quotient to one decimal; it does not round. Across a
- * full 7-day flare capture all 29 published `max_class` values reproduce under
- * truncation and only 11 under rounding, and rounding also invents classes that do
- * not exist at a decade edge (9.986e-7 would become "B10.0"). The quotient is snapped
- * to 12 significant digits first because binary division is inexact in an
- * input-dependent way: 4.9e-5 / 1e-5 evaluates to 4.8999999999999995, which a bare
- * truncation reports as M4.8 for a flux that is exactly M4.9.
- *
- * Null below the A1 floor of 1e-8 W/m², which includes zero and the negative
- * excursions the long channel occasionally reports. SWPC's scheme starts at A1.0, so
- * every string below that floor — "A0.0" for a zero, "A0.9" for 9.9e-9 — would be a
- * class no SWPC product writes, stating a classification that does not exist. In a
- * 7-day capture 431 of 9,982 long-channel readings were exactly 0.0 and none fell
- * between 0 and 1e-8, so the floor is where the published vocabulary ends rather
- * than a place real measurements sit.
+ * Truncate the shortest round-tripping decimal. Binary division would turn
+ * 4.9e-5 / 1e-5 into 4.8999999999999995, while rounding the quotient first
+ * could promote the last representable C-class reading to C10.0.
  */
-function classifyFlareWithMagnitude(fluxWm2: number): string | null {
-  const [letter, floor] = flareDecade(fluxWm2);
-  // flareDecade falls back to the A decade, so a reading that reaches no floor —
-  // sub-A1, zero, negative, NaN — fails this comparison and has no class.
-  if (!(fluxWm2 >= floor)) return null;
-  const quotient = Number((fluxWm2 / floor).toPrecision(12));
-  return `${letter}${(Math.floor(quotient * 10) / 10).toFixed(1)}`;
+function truncateScientific(value: number, precision: number): string {
+  const decimal = Math.abs(value).toExponential();
+  const e = decimal.indexOf('e');
+  const digits = decimal.slice(0, e).replace('.', '').padEnd(precision, '0');
+  return `${value < 0 ? '-' : ''}${digits[0]}.${digits.slice(1, precision)}${decimal.slice(e)}`;
+}
+
+/** One decimal place for nonnegative flux or SWPC class magnitude, scaled by a power of ten. */
+function truncateTenths(value: number, shift = 0): string {
+  const decimal = value.toExponential();
+  const e = decimal.indexOf('e');
+  const point = Number(decimal.slice(e + 1)) + shift + 1;
+  if (point < 0) return '0.0';
+  const digits = decimal
+    .slice(0, e)
+    .replace('.', '')
+    .padEnd(point + 1, '0');
+  return `${point === 0 ? '0' : digits.slice(0, point)}.${digits[point]}`;
+}
+
+/** SWPC truncates the magnitude to tenths of the class floor, including X10 and above. */
+function classifyFlare(fluxWm2: number) {
+  const [flareClass, floor] = FLARE_DECADES.find(([, min]) => fluxWm2 >= min) ?? A_DECADE;
+  return {
+    flareClass,
+    flareClassFull:
+      fluxWm2 >= floor ? `${flareClass}${truncateTenths(fluxWm2, -Math.log10(floor))}` : null,
+  };
 }
 
 /**
@@ -150,26 +145,6 @@ const SOURCE_REGION_UNAVAILABLE: Record<FeedFailureReason, string> = {
     "Source-region attribution is unavailable: SWPC's edited-events feed no longer answers at its path or in its documented shape, so flare events carry no sourceRegion or sourceRegionStatus. Retrying will not help.",
 };
 
-/**
- * Format X-ray flux for display: 2 significant digits in scientific notation, e.g.
- * "1.4e-6 W/m²". Raw GOES values carry ~16 digits of IEEE-754 noise, which is what
- * `fluxWm2Value` is for — a caller comparing numbers reads that field rather than
- * parsing this string (#4).
- */
-function formatFlux(fluxWm2: number): string {
-  return `${fluxWm2.toExponential(1)} W/m²`;
-}
-
-/**
- * Round integral proton flux to 3 significant figures. Raw GOES values carry
- * ~16 digits of IEEE-754 noise (e.g. 0.2243340015411377); pfu are read as plain
- * decimals across the S-scale range, so a rounded number (not a string) is the
- * sensible form — 0.224, 151, 12300.
- */
-function roundProtonFlux(fluxPfu: number): number {
-  return Number(fluxPfu.toPrecision(3));
-}
-
 /** Classify proton flux to NOAA S-scale. */
 function classifySScale(fluxPfu: number): number {
   if (fluxPfu >= 100000) return 5;
@@ -186,11 +161,6 @@ const ELECTRON_ALERT_THRESHOLD_PFU = 1000;
 /** Cadence of SWPC's GOES integral electron feed, in minutes per reading. */
 const ELECTRON_CADENCE_MINUTES = 5;
 
-/** Round GOES ≥2 MeV electron flux to 1 decimal place for display without truncating peaks. */
-function roundElectronFlux(fluxPfu: number): number {
-  return Math.round(fluxPfu * 10) / 10;
-}
-
 /** Pick the smallest GOES electron feed span that covers `electronHours` in one fetch. */
 function electronSpanForHours(electronHours: number | undefined): ElectronFeedSpan {
   if (electronHours === undefined || electronHours <= 24) return '1-day';
@@ -201,29 +171,47 @@ function electronSpanForHours(electronHours: number | undefined): ElectronFeedSp
 /**
  * Summarize GOES ≥2 MeV electron readings inside `[cutoffMs, ∞)`.
  *
- * Threshold crossings (`>= 1000` pfu) and peak selection evaluate raw unrounded flux so
- * a value like `999.96` never counts as an alert crossing even though it rounds to
- * `1000`. Duration multiplies readings above threshold by the 5-minute feed cadence
- * without bridging upstream gaps.
+ * The service orders readings oldest first. Count each UTC slot once, even if
+ * several readings qualify. Every raw value still competes for the peak.
  */
 function summarizeElectronWindow(readings: readonly ElectronFlux[], cutoffMs: number) {
   let peak: ElectronFlux | null = null;
+  let firstReading: string | null = null;
+  let lastReading: string | null = null;
+  let lastSlot: number | undefined;
+  let lastAboveSlot: number | undefined;
+  let observedMinutes = 0;
+  let gapMinutes = 0;
   let aboveCount = 0;
   let firstAbove1000: string | null = null;
   let lastAbove1000: string | null = null;
 
   for (const r of readings) {
-    if (!(Date.parse(r.timeTag) >= cutoffMs)) continue;
+    const timeMs = Date.parse(r.timeTag);
+    if (!(timeMs >= cutoffMs)) continue;
+    const slot = Math.floor(timeMs / (ELECTRON_CADENCE_MINUTES * 60_000));
+    if (slot !== lastSlot) {
+      if (lastSlot !== undefined) gapMinutes += (slot - lastSlot - 1) * ELECTRON_CADENCE_MINUTES;
+      observedMinutes += ELECTRON_CADENCE_MINUTES;
+      lastSlot = slot;
+    }
+    firstReading ??= r.timeTag;
+    lastReading = r.timeTag;
     if (peak === null || r.fluxPfu > peak.fluxPfu) peak = r;
     if (r.fluxPfu >= ELECTRON_ALERT_THRESHOLD_PFU) {
-      aboveCount += 1;
+      if (slot !== lastAboveSlot) aboveCount += 1;
+      lastAboveSlot = slot;
       if (firstAbove1000 === null) firstAbove1000 = r.timeTag;
       lastAbove1000 = r.timeTag;
     }
   }
 
   return {
-    maxPfu: peak === null ? null : roundElectronFlux(peak.fluxPfu),
+    firstReading,
+    lastReading,
+    observedMinutes,
+    gapMinutes,
+    maxPfu: peak === null ? null : Number(truncateTenths(peak.fluxPfu)),
     maxTime: peak === null ? null : peak.timeTag,
     minutesAbove1000: aboveCount * ELECTRON_CADENCE_MINUTES,
     firstAbove1000,
@@ -249,17 +237,13 @@ function formatChance(percent: number | null): string {
 const XraySchema = z
   .object({
     timeTag: z.string().describe('ISO 8601 measurement time.'),
-    fluxWm2: z
-      .string()
-      .describe('Long-channel (0.1–0.8 nm) X-ray flux for display, e.g. "1.4e-6 W/m²".'),
-    fluxWm2Value: z.number().describe('fluxWm2 as an unformatted number, in W/m².'),
-    flareClass: z.string().describe('Flare class letter: A, B, C, M, or X.'),
+    fluxWm2: z.string().describe('0.1–0.8 nm flux truncated to 2 digits, e.g. "1.4e-6 W/m²".'),
+    fluxWm2Value: z.number().describe('Raw flux in W/m².'),
+    flareClass: z.string().describe('Flare class (A/B/C/M/X).'),
     flareClassFull: z
       .string()
       .nullable()
-      .describe(
-        'Class with magnitude, e.g. "B2.5"; null below A1 (1e-8 W/m²), zero and negative readings included.',
-      ),
+      .describe('Class and magnitude, e.g. "B2.5". Null below A1 (1e-8 W/m²), including ≤0.'),
     satellite: z.number().describe('GOES satellite number.'),
   })
   .describe('One GOES X-ray reading.');
@@ -267,38 +251,29 @@ const XraySchema = z
 const FlareSchema = z
   .object({
     beginTime: z.string().describe('ISO 8601 UTC onset time.'),
-    maxTime: z
-      .string()
-      .nullable()
-      .describe('ISO 8601 UTC peak time; null when SWPC recorded no peak.'),
+    maxTime: z.string().nullable().describe('ISO 8601 UTC peak, null if unrecorded.'),
     endTime: z.string().nullable().describe('ISO 8601 UTC decay time; null while in progress.'),
     beginClass: z.string().describe('Class at onset, e.g. "B4.2".'),
-    maxClass: z
-      .string()
-      .nullable()
-      .describe('Peak class as SWPC publishes it, e.g. "M5.2"; null when SWPC recorded no peak.'),
+    maxClass: z.string().nullable().describe('SWPC peak class (e.g. M5.2), null if unrecorded.'),
     endClass: z.string().nullable().describe('Class at decay; null while in progress.'),
-    peakFluxWm2: z
-      .number()
-      .nullable()
-      .describe('Peak long-channel (0.1–0.8 nm) flux, in W/m²; null when SWPC recorded no peak.'),
+    peakFluxWm2: z.number().nullable().describe('Peak 0.1–0.8 nm flux (W/m²), null if unrecorded.'),
     rScale: z
       .number()
       .nullable()
-      .describe('R level (0–5) the peak flux implies; 0 is below R1, null with no recorded peak.'),
+      .describe('Peak flux R level (0–5), 0 below R1, null without peak.'),
     satellite: z.number().describe('GOES satellite number.'),
     sourceRegion: z
       .number()
       .nullable()
       .optional()
       .describe(
-        'NOAA region SWPC credited, as in activeRegions[].region; null unless sourceRegionStatus is "assigned".',
+        'SWPC credit (activeRegions[].region), null unless sourceRegionStatus is "assigned".',
       ),
     sourceRegionStatus: z
       .enum(['assigned', 'unassigned', 'not_yet_edited'])
       .optional()
       .describe(
-        'Only with include_source_region: "unassigned" means the edited record names no region yet (SWPC may credit one later, most often for recent flares); "not_yet_edited" means no edited record yet (SWPC lags hours).',
+        'With include_source_region only. "unassigned" means edited without credit (SWPC may add it later, especially for recent flares). "not_yet_edited" means no record yet (hours of lag).',
       ),
   })
   .describe('One GOES X-ray flare event.');
@@ -307,10 +282,7 @@ const F107Schema = z
   .object({
     observedTime: z.string().describe('ISO 8601 UTC observation time; can be ~24 h old.'),
     fluxSfu: z.number().describe('10.7 cm (2800 MHz) solar radio flux, in sfu.'),
-    ninetyDayMeanSfu: z
-      .number()
-      .nullable()
-      .describe('90-day mean flux in sfu; null when the record carries none.'),
+    ninetyDayMeanSfu: z.number().nullable().describe('90-day mean flux (sfu), null if absent.'),
     reportingSchedule: z.string().describe('Penticton report: "Morning", "Noon", or "Afternoon".'),
   })
   .describe('Daily F10.7 reading.');
@@ -320,80 +292,71 @@ const SolarRegionSchema = z
     region: z.number().describe('NOAA active region number.'),
     location: z.string().describe('Heliographic location, e.g. "N17E47".'),
     latitude: z.string().describe('Heliographic latitude, e.g. "N17".'),
-    spotClass: z
-      .string()
-      .describe('Sunspot class, e.g. "Dsi"; empty for a spotless region (plage).'),
-    numberSpots: z.number().describe('Sunspot count; 0 for a spotless region.'),
-    magClass: z.string().describe('Magnetic class, e.g. "B"; empty for a spotless region.'),
+    spotClass: z.string().describe('Sunspot class (e.g. Dsi), empty if spotless (plage).'),
+    numberSpots: z.number().describe('Sunspots, 0 if spotless.'),
+    magClass: z.string().describe('Magnetic class (e.g. B), empty if spotless.'),
     areaMillionths: z
       .number()
       .nullable()
-      .describe('Sunspot area in millionths of the hemisphere; null for a spotless region.'),
-    firstObserved: z.string().describe('ISO 8601 UTC time SWPC first recorded this region.'),
-    cFlareCount: z
-      .number()
-      .describe('C-class flares SWPC credited to this region on observedDate.'),
-    mFlareCount: z
-      .number()
-      .describe('M-class flares SWPC credited to this region on observedDate.'),
-    xFlareCount: z
-      .number()
-      .describe('X-class flares SWPC credited to this region on observedDate.'),
+      .describe('Sunspot area (millionths of hemisphere), null if spotless.'),
+    firstObserved: z.string().describe('First SWPC record (ISO 8601 UTC).'),
+    cFlareCount: z.number().describe('SWPC C-class flares here on observedDate.'),
+    mFlareCount: z.number().describe('SWPC M-class flares here on observedDate.'),
+    xFlareCount: z.number().describe('SWPC X-class flares here on observedDate.'),
     cFlareProbability: z
       .number()
       .nullable()
-      .describe('C-class flare chance (%) for the UTC day after observedDate; null when missing.'),
+      .describe('Next UTC day C-class flare chance (%), null if absent.'),
     mFlareProbability: z
       .number()
       .nullable()
-      .describe('M-class flare chance (%) for the UTC day after observedDate; null when missing.'),
+      .describe('Next UTC day M-class flare chance (%), null if absent.'),
     xFlareProbability: z
       .number()
       .nullable()
-      .describe('X-class flare chance (%) for the UTC day after observedDate; null when missing.'),
+      .describe('Next UTC day X-class flare chance (%), null if absent.'),
     protonProbability: z
       .number()
       .nullable()
-      .describe('Proton event chance (%) for the UTC day after observedDate; null when missing.'),
+      .describe('Next UTC day proton event chance (%), null if absent.'),
     observedDate: z
       .string()
-      .describe('UTC observation date: the flare counts cover it, the probabilities the next day.'),
+      .describe('UTC date of flare counts. Probabilities cover the following day.'),
   })
   .describe('One active solar region.');
 
 const ProbsSchema = z
   .object({
     date: z.string().describe('Forecast date.'),
-    cClass1Day: z.number().nullable().describe('Deprecated: use cClassProbability (same value).'),
+    cClass1Day: z.number().nullable().describe('Deprecated alias of cClassProbability.'),
     cClassProbability: z
       .number()
       .nullable()
-      .describe('C-class flare chance (%) for this date; null when missing.'),
-    mClass1Day: z.number().nullable().describe('Deprecated: use mClassProbability (same value).'),
+      .describe('Daily C-class flare chance (%), null if absent.'),
+    mClass1Day: z.number().nullable().describe('Deprecated alias of mClassProbability.'),
     mClassProbability: z
       .number()
       .nullable()
-      .describe('M-class flare chance (%) for this date; null when missing.'),
-    xClass1Day: z.number().nullable().describe('Deprecated: use xClassProbability (same value).'),
+      .describe('Daily M-class flare chance (%), null if absent.'),
+    xClass1Day: z.number().nullable().describe('Deprecated alias of xClassProbability.'),
     xClassProbability: z
       .number()
       .nullable()
-      .describe('X-class flare chance (%) for this date; null when missing.'),
-    protons1Day: z
-      .number()
-      .nullable()
-      .describe('Deprecated: use protonEventProbability (same value).'),
+      .describe('Daily X-class flare chance (%), null if absent.'),
+    protons1Day: z.number().nullable().describe('Deprecated alias of protonEventProbability.'),
     protonEventProbability: z
       .number()
       .nullable()
-      .describe('≥10 MeV proton event chance (%) for this date; null when missing.'),
+      .describe('Daily ≥10 MeV proton event chance (%), null if absent.'),
   })
   .describe('Flare probabilities for one day.');
 
 const ProtonSchema = z
   .object({
     timeTag: z.string().describe('ISO 8601 measurement time.'),
-    fluxPfu: z.number().describe('≥10 MeV integral proton flux in pfu, to 3 significant figures.'),
+    fluxPfu: z
+      .number()
+      .describe('≥10 MeV integral proton flux (pfu), truncated to 3 significant digits.'),
     sScale: z.number().describe('S level (0–5) for this flux.'),
     energy: z.string().describe('Energy channel, e.g. ">=10 MeV".'),
   })
@@ -402,7 +365,7 @@ const ProtonSchema = z
 const ElectronSchema = z
   .object({
     timeTag: z.string().describe('ISO 8601 UTC time.'),
-    fluxPfu: z.number().describe('≥2 MeV electron flux in pfu (1 decimal).'),
+    fluxPfu: z.number().describe('≥2 MeV flux (pfu), truncated to tenths.'),
     energy: z.string().describe('Energy channel, e.g. ">=2 MeV".'),
     satellite: z.number().describe('GOES satellite number.'),
     alertThresholdPfu: z.number().describe('SWPC ALTEF3 threshold in pfu (1000).'),
@@ -411,9 +374,13 @@ const ElectronSchema = z
 
 const ElectronWindowSchema = z
   .object({
-    maxPfu: z.number().nullable().describe('Peak ≥2 MeV flux in pfu; null if no readings.'),
+    firstReading: z.string().nullable().describe('First UTC reading, null if none.'),
+    lastReading: z.string().nullable().describe('Last UTC reading, null if none.'),
+    observedMinutes: z.number().describe('Minutes observed (5 per distinct slot).'),
+    gapMinutes: z.number().describe('Minutes missing between first and last readings.'),
+    maxPfu: z.number().nullable().describe('Peak pfu truncated to tenths, null if none.'),
     maxTime: z.string().nullable().describe('ISO 8601 UTC peak time; null if no readings.'),
-    minutesAbove1000: z.number().describe('Minutes ≥1000 pfu (raw flux, 5 min/reading).'),
+    minutesAbove1000: z.number().describe('Minutes ≥1000 pfu (raw, 5 per slot).'),
     firstAbove1000: z
       .string()
       .nullable()
@@ -427,7 +394,7 @@ const ElectronWindowSchema = z
 
 export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
   title: 'Get Solar Activity',
-  description: `Solar flare, radiation storm, and energetic-particle picture: discrete flare events from the past week with peak class and R-scale level, recent GOES X-ray flux with flare-class labels (A/B/C/M/X) and class magnitude, the daily F10.7 cm solar radio flux, 3-day flare-class probabilities (C/M/X), active solar regions with per-region flare probabilities, GOES ≥10 MeV integral proton flux with NOAA S-scale, and GOES ≥2 MeV integral electron flux against the 1,000 pfu ALTEF3 charging threshold (pass electron_hours for peak and duration above 1,000 pfu). For operators tracking HF radio blackout (R-scale, driven by X-ray), radiation storm risk (S-scale, driven by protons), and satellite deep-dielectric charging (≥2 MeV electrons). Each active region carries the C/M/X flare counts SWPC attributed to it that UTC day, which identify the region driving current activity; set include_source_region to tag each flare event, B-class included, with the region SWPC's edited events credit it to.`,
+  description: `Track HF radio blackouts (X-ray, R-scale), radiation storms (protons, S-scale) and satellite deep-dielectric charging (≥2 MeV electrons). Returns discrete flares from the past week with peak class and R level, recent GOES X-ray flux with class (A/B/C/M/X) and magnitude, daily F10.7 cm radio flux, 3-day C/M/X and proton probabilities, and SWPC's 24-hour polar cap absorption forecast (PCAF, exact issue time unknown). Active regions include per-region probabilities and SWPC's C/M/X flare counts for that UTC day. Set include_source_region to tag individual flares, including B-class, with the region SWPC's edited events credit. GOES integral flux includes ≥10 MeV protons with NOAA S level and ≥2 MeV electrons against the 1,000 pfu ALTEF3 charging threshold. Pass electron_hours for peak and duration at or above that threshold.`,
   annotations: { readOnlyHint: true, openWorldHint: true, idempotentHint: true },
   input: z.object({
     include_regions: z
@@ -458,7 +425,7 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
       .max(168)
       .optional()
       .describe(
-        'Optional lookback in hours (1–168) to compute electronWindow (peak ≥2 MeV flux and minutes ≥1000 pfu). Omit to return only latestElectron from the 1-day feed.',
+        'Lookback hours (1–168) for electronWindow (peak ≥2 MeV flux, minutes ≥1000 pfu, coverage and internal gaps). Omit for latestElectron alone from the 1-day feed.',
       ),
   }),
   output: z.object({
@@ -466,16 +433,22 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     recentXray: z.array(XraySchema).describe('X-ray readings from the past hour, oldest first.'),
     recentFlares: z
       .array(FlareSchema)
-      .describe('Flares with onset inside flare_hours, oldest first; empty when none began.'),
-    f107: F107Schema.nullable().describe(
-      "Latest Noon report, SWPC's daily F10.7 value; null when the feed has none.",
-    ),
-    probabilities: z.array(ProbsSchema).describe('3-day flare probability forecast.'),
+      .describe('Onsets within flare_hours, oldest first, empty if none.'),
+    f107: F107Schema.nullable().describe('SWPC daily F10.7 (latest Noon report), null if absent.'),
+    probabilities: z
+      .array(ProbsSchema)
+      .describe('3 days after the latest archive date before today UTC, empty if none.'),
+    polarCapAbsorption: z
+      .string()
+      .nullable()
+      .describe(
+        'Same row’s 24-hour polar cap absorption forecast (PCAF), issue time unknown. Null if absent.',
+      ),
     latestProton: ProtonSchema.nullable().describe(
-      'Newest ≥10 MeV proton reading with a flux; null when none.',
+      'Latest measured ≥10 MeV proton flux, null if none.',
     ),
     latestElectron: ElectronSchema.nullable().describe(
-      'Newest ≥2 MeV electron reading; null when none.',
+      'Latest ≥2 MeV electron reading, null if none.',
     ),
     electronWindow: ElectronWindowSchema.optional().describe(
       '≥2 MeV window summary; omitted without electron_hours.',
@@ -519,11 +492,11 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     {
       reason: 'feed_moved',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403), a 501, a redirect the client cannot follow, or a non-array GOES electron feed body. Fails in one attempt.',
+      when: 'Permanent SWPC 4xx (e.g. 404, 410, 401, 403), 501, redirect the client cannot follow, or malformed required JSON product (wrong shape or no usable rows in a nonempty array). This includes a non-array GOES electron product. Fails in one attempt.',
       retryable: false,
       thrownBy: 'service',
       recovery:
-        'Retrying will not help — the SWPC feed path no longer resolves or no longer has the expected shape; the feed URL needs updating against SWPC current inventory.',
+        'Retrying will not help. Check the feed path and product format against the current SWPC inventory.',
     },
   ],
 
@@ -544,7 +517,7 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     // reports any other failure as `unavailable`, which omits the region fields and adds
     // a notice. It runs in this Promise.all so its retry ladder overlaps the required
     // feeds' instead of adding a second 45 s budget after them.
-    const [xray, flares, f107, probs, protons, electrons, regions, sourceRegions] =
+    const [xray, flares, f107, forecast, protons, electrons, regions, sourceRegions] =
       await Promise.all([
         svc.getXrayFlux(ctx),
         svc.getXrayFlares(ctx),
@@ -559,10 +532,9 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     /** One X-ray reading, with the class letter and the class-with-magnitude. */
     const toXrayReading = (r: { timeTag: string; fluxWm2: number; satellite: number }) => ({
       timeTag: r.timeTag,
-      fluxWm2: formatFlux(r.fluxWm2),
+      fluxWm2: `${truncateScientific(r.fluxWm2, 2)} W/m²`,
       fluxWm2Value: r.fluxWm2,
-      flareClass: classifyFlare(r.fluxWm2),
-      flareClassFull: classifyFlareWithMagnitude(r.fluxWm2),
+      ...classifyFlare(r.fluxWm2),
       satellite: r.satellite,
     });
 
@@ -632,8 +604,7 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     const latestProton = latestProtonRaw
       ? {
           timeTag: latestProtonRaw.timeTag,
-          // S-scale is classified from the raw value; round only for display.
-          fluxPfu: roundProtonFlux(latestProtonRaw.fluxPfu),
+          fluxPfu: Number(truncateScientific(latestProtonRaw.fluxPfu, 3)),
           sScale: classifySScale(latestProtonRaw.fluxPfu),
           energy: latestProtonRaw.energy,
         }
@@ -648,7 +619,7 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
     const latestElectron = latestElectronRaw
       ? {
           timeTag: latestElectronRaw.timeTag,
-          fluxPfu: roundElectronFlux(latestElectronRaw.fluxPfu),
+          fluxPfu: Number(truncateTenths(latestElectronRaw.fluxPfu)),
           energy: latestElectronRaw.energy,
           satellite: latestElectronRaw.satellite,
           alertThresholdPfu: ELECTRON_ALERT_THRESHOLD_PFU,
@@ -671,17 +642,8 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
             reportingSchedule: f107.reportingSchedule,
           }
         : null,
-      probabilities: probs.map((p) => ({
-        date: p.date,
-        cClass1Day: p.cClass1Day,
-        cClassProbability: p.cClassProbability,
-        mClass1Day: p.mClass1Day,
-        mClassProbability: p.mClassProbability,
-        xClass1Day: p.xClass1Day,
-        xClassProbability: p.xClassProbability,
-        protons1Day: p.protons1Day,
-        protonEventProbability: p.protonEventProbability,
-      })),
+      probabilities: forecast.probabilities,
+      polarCapAbsorption: forecast.polarCapAbsorption,
       latestProton,
       latestElectron,
       ...(electronWindow !== undefined ? { electronWindow } : {}),
@@ -780,12 +742,20 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
       const above =
         w.firstAbove1000 !== null || w.lastAbove1000 !== null
           ? `${w.minutesAbove1000} min (${w.firstAbove1000 === null ? 'unavailable' : escapeMarkdownInline(w.firstAbove1000)} to ${w.lastAbove1000 === null ? 'unavailable' : escapeMarkdownInline(w.lastAbove1000)})`
-          : `${w.minutesAbove1000} min (none ≥1000 pfu)`;
+          : `${w.minutesAbove1000} min (${w.observedMinutes ? 'none ≥1000 pfu' : 'no readings available'})`;
       lines.push(`**Window Peak:** ${peak} | **≥1000 pfu:** ${above}`);
+      const bounds =
+        w.firstReading === null || w.lastReading === null
+          ? 'no readings available'
+          : `${escapeMarkdownInline(w.firstReading)} to ${escapeMarkdownInline(w.lastReading)}`;
+      lines.push(
+        `**Coverage:** ${w.observedMinutes} min observed, ${w.gapMinutes} min missing (${bounds})`,
+      );
     }
-    if (result.probabilities.length > 0) {
-      lines.push('');
-      lines.push('### Flare Probabilities (3-day forecast)');
+    lines.push('', '### Flare Probabilities (3-day forecast)');
+    if (result.probabilities.length === 0) {
+      lines.push('Unavailable (no forecast dated before today UTC)');
+    } else {
       for (const p of result.probabilities) {
         lines.push(
           `**${escapeMarkdownInline(p.date)}:** C=${formatChance(p.cClassProbability)} | M=${formatChance(p.mClassProbability)} | X=${formatChance(p.xClassProbability)} | Proton=${formatChance(p.protonEventProbability)}`,
@@ -807,6 +777,10 @@ export const getSolarActivity = tool('noaa_spaceweather_get_solar_activity', {
         if (divergent.length > 0) lines.push(`  (deprecated, differs: ${divergent.join(' ')})`);
       }
     }
+    lines.push(
+      '',
+      `**Polar cap absorption (24-hour PCAF):** ${result.polarCapAbsorption === null ? 'Unavailable' : escapeMarkdownInline(result.polarCapAbsorption)}`,
+    );
     if (result.activeRegions.length > 0) {
       lines.push('');
       lines.push('### Active Solar Regions');

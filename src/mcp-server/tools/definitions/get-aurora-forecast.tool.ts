@@ -6,6 +6,7 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { longitudeDelta } from '@/services/space-weather/longitude-delta.js';
 import {
   DARKNESS_STATES,
   type Darkness,
@@ -17,6 +18,7 @@ import {
   auroraBandForGeomagneticLatitude,
   getSpaceWeatherService,
 } from '@/services/space-weather/space-weather-service.js';
+import { swpcInstant } from '@/services/space-weather/swpc-products.js';
 import type { AuroraGridPoint } from '@/services/space-weather/types.js';
 
 /**
@@ -45,11 +47,6 @@ function toGeomagneticLatitude(latitude: number, longitude: number): number {
     Math.sin(lat) * Math.sin(poleLat) + Math.cos(lat) * Math.cos(poleLat) * Math.cos(deltaLon);
   // Clamp against float drift past ±1 at the poles, where asin is undefined.
   return Math.asin(Math.min(1, Math.max(-1, sinGeomagnetic))) / DEG_TO_RAD;
-}
-
-/** Signed angular separation between two longitudes, in degrees: [−180, 180). */
-function longitudeDelta(a: number, b: number): number {
-  return ((((a - b + 180) % 360) + 360) % 360) - 180;
 }
 
 /** Find the nearest grid point (1° resolution) and return its aurora probability. */
@@ -263,7 +260,7 @@ export const getAuroraForecast = tool('noaa_spaceweather_get_aurora_forecast', {
   }),
   output: z.object({
     observationTime: z.string().describe('ISO 8601 OVATION observation time.'),
-    forecastTime: z.string().describe('ISO 8601 time the forecast is valid for.'),
+    forecastTime: z.string().describe('OVATION valid time (ISO 8601, UTC if offset omitted).'),
     localLookup: z
       .object({
         requestedLatitude: z.number().describe('Requested geographic latitude, in degrees.'),
@@ -318,7 +315,7 @@ export const getAuroraForecast = tool('noaa_spaceweather_get_aurora_forecast', {
         verdict: z
           .string()
           .describe(
-            'Visibility verdict, e.g. "Good aurora chance (42%) — Kp≥6.67 (G3) needed at 51.2° geomagnetic."; opens "Not visible — daylight" when darkness is day.',
+            'Visibility advice ("Not visible — daylight" by day) or the expired forecast time after 30 min of grace.',
           ),
       })
       .nullable()
@@ -332,6 +329,11 @@ export const getAuroraForecast = tool('noaa_spaceweather_get_aurora_forecast', {
       ),
   }),
 
+  enrichment: {
+    notice: z.string().optional().describe('Unknown valid time or over 30 min past it.'),
+  },
+  enrichmentTrailer: { notice: { render: (value: string) => `> ${escapeMarkdownInline(value)}` } },
+
   errors: [
     {
       reason: 'feed_unavailable',
@@ -344,10 +346,10 @@ export const getAuroraForecast = tool('noaa_spaceweather_get_aurora_forecast', {
     {
       reason: 'feed_moved',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403), a 501, or a redirect the client cannot follow; or a coordinate lookup finds no parseable Forecast Time in the feed. Fails in one attempt.',
+      when: 'Permanent SWPC 4xx (e.g. 404, 410, 401, 403), 501, redirect the client cannot follow, or malformed required JSON product (wrong shape or no usable rows in a nonempty array). This includes an unusable OVATION grid or a local lookup without a valid Forecast Time. Fails in one attempt.',
       retryable: false,
       recovery:
-        'Retrying will not help — the SWPC feed path no longer resolves or no longer has the expected shape; the feed URL needs updating against SWPC current inventory.',
+        'Retrying will not help. Check the feed path and product format against the current SWPC inventory.',
     },
     {
       reason: 'invalid_coordinates',
@@ -384,13 +386,24 @@ export const getAuroraForecast = tool('noaa_spaceweather_get_aurora_forecast', {
       ? `${topPoint.latitude >= 0 ? `${topPoint.latitude}°N` : `${Math.abs(topPoint.latitude)}°S`}, ${topPoint.longitude >= 0 ? `${topPoint.longitude}°E` : `${Math.abs(topPoint.longitude)}°W`}`
       : 'Unknown';
 
-    // Local lookup
+    // SWPC may fall back to zero lead time. Allow a short publication lag.
+    const forecastAt = swpcInstant(aurora.meta.forecastTime);
+    const expired = forecastAt !== null && Date.now() - forecastAt.getTime() > 30 * 60_000;
+    if (!forecastAt && lat == null) {
+      ctx.enrich.notice(
+        'OVATION forecast freshness is unknown because the valid time is missing or invalid.',
+      );
+    } else if (expired) {
+      ctx.enrich.notice(
+        'The OVATION forecast expired more than 30 minutes ago. Read the grid as historical.',
+      );
+    }
+
     let localLookup = null;
     if (lat != null && lon != null) {
       // Whether the sun is up at the requested point is judged at the forecast time,
       // so a feed without one leaves nothing to judge the verdict against.
-      const forecastAt = new Date(aurora.meta.forecastTime);
-      if (Number.isNaN(forecastAt.getTime())) {
+      if (!forecastAt) {
         throw ctx.fail(
           'feed_moved',
           'OVATION feed carried no parseable Forecast Time; the daylight check at the requested coordinates needs it.',
@@ -424,7 +437,9 @@ export const getAuroraForecast = tool('noaa_spaceweather_get_aurora_forecast', {
           horizonMaxPercent: horizon?.percent ?? null,
           horizonMaxLatitude: horizon?.latitude ?? null,
           horizonDistanceKm: horizon?.distanceKm ?? null,
-          verdict: buildVerdict({ band, darkness, geomLat, horizon, lat, pct, sunElevation }),
+          verdict: expired
+            ? `Forecast expired. Valid time was ${forecastAt.toISOString().replace('.000Z', 'Z')}.`
+            : buildVerdict({ band, darkness, geomLat, horizon, lat, pct, sunElevation }),
         };
       }
     }

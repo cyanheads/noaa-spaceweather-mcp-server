@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite it as below."
 title: noaa-spaceweather-mcp-server
-abstract: "Query NOAA SWPC space weather: geomagnetic storm scales, Kp index, aurora forecasts, solar wind, solar activity, and alerts via MCP. STDIO or Streamable HTTP."
+abstract: "Query NOAA SWPC storm scales, Kp index, aurora forecasts, solar wind, solar activity, HF absorption, and alerts via MCP. STDIO or Streamable HTTP."
 type: software
 authors:
   - family-names: Hand

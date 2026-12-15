@@ -3,8 +3,8 @@
  * @module tests/tools/get-conditions.tool.test
  */
 
-import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createMockContext, runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   KpEstimated1mResult,
   KpObservation,
@@ -20,6 +20,9 @@ import { getConditions } from '@/mcp-server/tools/definitions/get-conditions.too
 import { getSpaceWeatherService } from '@/services/space-weather/space-weather-service.js';
 
 const mockGetSpaceWeatherService = vi.mocked(getSpaceWeatherService);
+
+beforeEach(() => vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-06-04T15:00:00Z') }));
+afterEach(() => vi.useRealTimers());
 
 function makeScalesData(gScale = 0, rScale = 0, sScale = 0): NoaaScalesData {
   const makeEntry = (cat: 'G' | 'R' | 'S', scale: number) => ({
@@ -446,6 +449,7 @@ function makeProbabilityForecastScales(): NoaaScalesData {
 
 describe('getConditions forecast R/S probabilities (#23)', () => {
   beforeEach(() => {
+    vi.setSystemTime(new Date('2026-09-17T17:13:00Z'));
     vi.resetAllMocks();
   });
 
@@ -543,6 +547,62 @@ describe('getConditions forecast R/S probabilities (#23)', () => {
 
     // Both halves render — gating the probabilities on a null level would hide them.
     expect(text).toContain('R: R1 (scale 1) minor · 30% R1–R2, 5% R3+');
+  });
+});
+
+describe('NOAA observation freshness', () => {
+  async function snapshot(stamp: string, g = 2, missingKp = false) {
+    const scales = makeProbabilityForecastScales();
+    scales.today.observedAt = stamp;
+    scales.today.G = makeScalesData(g).today.G;
+    mockGetSpaceWeatherService.mockReturnValue({
+      getNoaaScales: vi.fn().mockResolvedValue(scales),
+      getKpObserved: vi.fn().mockResolvedValue(makeKpObservations(1)),
+      getKpEstimated1m: vi
+        .fn()
+        .mockResolvedValue(missingKp ? { status: 'empty' } : ESTIMATED_1M_OK),
+    } as never);
+    return runToolContract(getConditions, {});
+  }
+  it('gives dated outlooks across UTC midnight even at exactly one hour', async () => {
+    vi.setSystemTime(new Date('2026-09-18T00:55:00Z'));
+    const response = await snapshot('2026-09-17T23:55:00Z');
+    expect(response.structuredContent).not.toHaveProperty('notice');
+    expect(response.structuredContent).toMatchObject({
+      summary:
+        'G2 moderate geomagnetic storm in progress. G1 minor geomagnetic storm forecast for 2026-09-17.',
+    });
+    expect(response.content[0]).toMatchObject({
+      text: expect.stringContaining('3-Day Forecast (starts 2026-09-17)'),
+    });
+  });
+  it.each([0, 2])('dates old G%i readings and composes both notices', async (g) => {
+    vi.setSystemTime(new Date('2026-09-19T17:15:00Z'));
+    const response = await snapshot('2026-09-17T17:13:00Z', g, true);
+    expect(response.structuredContent).toMatchObject({
+      summary: expect.stringMatching(/^2026-09-17T17:13:00Z.*(Quiet|G2).*forecast for 2026-09-17/),
+      notice: expect.stringMatching(/2882 minutes old.*Provisional/),
+    });
+    expect(response.content).toMatchObject([
+      { text: expect.stringContaining('2026-09-17T17:13:00Z') },
+      { text: expect.stringMatching(/2882 minutes old.*Provisional/) },
+    ]);
+    expect(JSON.stringify(response)).not.toMatch(/in progress|Quiet now|starts today/);
+  });
+  it('warns one millisecond past one hour', async () => {
+    vi.setSystemTime(new Date('2026-09-17T18:13:00.001Z'));
+    const response = await snapshot('2026-09-17T17:13:00Z');
+    expect(response.structuredContent).toMatchObject({
+      notice: expect.stringContaining('minutes old'),
+    });
+  });
+  it.each(['', 'bad', '2026-02-30T03:00:00Z'])('leaves freshness unknown for %j', async (time) => {
+    const response = await snapshot(time);
+    expect(response.structuredContent).toMatchObject({
+      summary: expect.stringContaining('G2'),
+      notice: expect.stringContaining('unknown'),
+    });
+    expect(JSON.stringify(response)).not.toMatch(/in progress|Quiet now|minutes old|starts today/);
   });
 });
 

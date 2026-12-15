@@ -179,6 +179,9 @@ src/
   services/
     space-weather/
       space-weather-service.ts          # NOAA SWPC feed client + normalization
+      swpc-products.ts                  # SWPC product schemas and row validation
+      drap-point.ts                     # D-RAP global table and nearest-cell lookup
+      longitude-delta.ts                # Wrapped distance in longitude for D-RAP and OVATION
       solar-position.ts                 # Solar elevation + darkness state (pure)
       kp-headline.ts                    # Headline Kp + unavailable-bin split shared by the Kp tools (pure)
       types.ts                          # Domain types (KpRecord, ScaleEntry, etc.)
@@ -189,6 +192,7 @@ src/
       get-aurora-forecast.tool.ts       # noaa_spaceweather_get_aurora_forecast
       get-solar-wind.tool.ts            # noaa_spaceweather_get_solar_wind
       get-solar-activity.tool.ts        # noaa_spaceweather_get_solar_activity
+      get-hf-absorption.tool.ts         # noaa_spaceweather_get_hf_absorption
       get-alerts.tool.ts                # noaa_spaceweather_get_alerts
       index.ts                          # Barrel — allToolDefinitions
 ```

@@ -36,6 +36,42 @@ exports[`tool output schemas > noaa_spaceweather_get_alerts keeps its advertised
           "phenomenon": {
             "type": "string",
           },
+          "predictedDays": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "date": {
+                  "format": "date",
+                  "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))$",
+                  "type": "string",
+                },
+                "level": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "G1",
+                        "G2",
+                        "G3",
+                        "G4",
+                        "G5",
+                        "None",
+                      ],
+                      "type": "string",
+                    },
+                    {
+                      "type": "null",
+                    },
+                  ],
+                },
+              },
+              "required": [
+                "date",
+                "level",
+              ],
+              "type": "object",
+            },
+            "type": "array",
+          },
           "productId": {
             "type": "string",
           },
@@ -53,6 +89,18 @@ exports[`tool output schemas > noaa_spaceweather_get_alerts keeps its advertised
             "type": [
               "string",
               "null",
+            ],
+          },
+          "thresholdReachedAt": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "pattern": "^(?:(?:\\d\\d[2468][048]|\\d\\d[13579][26]|\\d\\d0[48]|[02468][048]00|[13579][26]00)-02-29|\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|(?:02)-(?:0[1-9]|1\\d|2[0-8])))T(?:(?:[01]\\d|2[0-3]):[0-5]\\d:[0-5]\\d(?:\\.\\d+)?(?:Z))$",
+                "type": "string",
+              },
+              {
+                "type": "null",
+              },
             ],
           },
           "validFrom": {
@@ -78,6 +126,8 @@ exports[`tool output schemas > noaa_spaceweather_get_alerts keeps its advertised
           "serialNumber",
           "phenomenon",
           "issueDatetime",
+          "thresholdReachedAt",
+          "predictedDays",
           "validFrom",
           "validTo",
           "message",
@@ -247,6 +297,9 @@ exports[`tool output schemas > noaa_spaceweather_get_aurora_forecast keeps its a
           "type": "null",
         },
       ],
+    },
+    "notice": {
+      "type": "string",
     },
     "observationTime": {
       "type": "string",
@@ -738,6 +791,80 @@ exports[`tool output schemas > noaa_spaceweather_get_conditions keeps its advert
 }
 `;
 
+exports[`tool output schemas > noaa_spaceweather_get_hf_absorption keeps its advertised shape (keys, types, required, enums) 1`] = `
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "frequencyMHz": {
+      "type": "number",
+    },
+    "gridLatitude": {
+      "type": "number",
+    },
+    "gridLongitude": {
+      "type": "number",
+    },
+    "notice": {
+      "type": "string",
+    },
+    "protonMessage": {
+      "type": [
+        "string",
+        "null",
+      ],
+    },
+    "protonWarning": {
+      "type": [
+        "string",
+        "null",
+      ],
+    },
+    "recoveryTime": {
+      "type": [
+        "string",
+        "null",
+      ],
+    },
+    "requestedLatitude": {
+      "type": "number",
+    },
+    "requestedLongitude": {
+      "type": "number",
+    },
+    "validTime": {
+      "type": "string",
+    },
+    "xrayMessage": {
+      "type": [
+        "string",
+        "null",
+      ],
+    },
+    "xrayWarning": {
+      "type": [
+        "string",
+        "null",
+      ],
+    },
+  },
+  "required": [
+    "requestedLatitude",
+    "requestedLongitude",
+    "gridLatitude",
+    "gridLongitude",
+    "validTime",
+    "frequencyMHz",
+    "recoveryTime",
+    "xrayMessage",
+    "xrayWarning",
+    "protonMessage",
+    "protonWarning",
+  ],
+  "type": "object",
+}
+`;
+
 exports[`tool output schemas > noaa_spaceweather_get_kp_index keeps its advertised shape (keys, types, required, enums) 1`] = `
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1058,7 +1185,22 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_activity keeps its ad
             "null",
           ],
         },
+        "firstReading": {
+          "type": [
+            "string",
+            "null",
+          ],
+        },
+        "gapMinutes": {
+          "type": "number",
+        },
         "lastAbove1000": {
+          "type": [
+            "string",
+            "null",
+          ],
+        },
+        "lastReading": {
           "type": [
             "string",
             "null",
@@ -1079,8 +1221,15 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_activity keeps its ad
         "minutesAbove1000": {
           "type": "number",
         },
+        "observedMinutes": {
+          "type": "number",
+        },
       },
       "required": [
+        "firstReading",
+        "lastReading",
+        "observedMinutes",
+        "gapMinutes",
         "maxPfu",
         "maxTime",
         "minutesAbove1000",
@@ -1236,6 +1385,12 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_activity keeps its ad
     },
     "notice": {
       "type": "string",
+    },
+    "polarCapAbsorption": {
+      "type": [
+        "string",
+        "null",
+      ],
     },
     "probabilities": {
       "items": {
@@ -1444,6 +1599,7 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_activity keeps its ad
     "recentFlares",
     "f107",
     "probabilities",
+    "polarCapAbsorption",
     "latestProton",
     "latestElectron",
     "sScale",
@@ -1477,6 +1633,9 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_wind keeps its advert
         "string",
         "null",
       ],
+    },
+    "bzMinutesInWindow": {
+      "type": "number",
     },
     "bzSouthMinutesInWindow": {
       "type": "number",
@@ -1659,6 +1818,12 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_wind keeps its advert
     "magWindowRecords": {
       "type": "number",
     },
+    "magWindowStart": {
+      "type": [
+        "string",
+        "null",
+      ],
+    },
     "notice": {
       "type": "string",
     },
@@ -1711,6 +1876,12 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_wind keeps its advert
     "plasmaWindowRecords": {
       "type": "number",
     },
+    "plasmaWindowStart": {
+      "type": [
+        "string",
+        "null",
+      ],
+    },
     "speedMaxInWindow": {
       "type": [
         "number",
@@ -1727,6 +1898,8 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_wind keeps its advert
   "required": [
     "plasma",
     "mag",
+    "plasmaWindowStart",
+    "magWindowStart",
     "latestPlasma",
     "latestMag",
     "bzStatus",
@@ -1734,6 +1907,7 @@ exports[`tool output schemas > noaa_spaceweather_get_solar_wind keeps its advert
     "magCount",
     "bzMinInWindow",
     "bzMinTimeTag",
+    "bzMinutesInWindow",
     "bzSouthMinutesInWindow",
     "speedMaxInWindow",
     "speedMaxTimeTag",

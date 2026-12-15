@@ -11,6 +11,8 @@ import type { AppConfig } from '@cyanheads/mcp-ts-core/config';
 import { JsonRpcErrorCode, McpError, serviceUnavailable } from '@cyanheads/mcp-ts-core/errors';
 import type { StorageService } from '@cyanheads/mcp-ts-core/storage';
 import { fetchWithTimeout, type RequestContext, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import { parseDrapPoint } from './drap-point.js';
+import { normalizeSwpcTime, swpcProducts } from './swpc-products.js';
 import type {
   AuroraForecastData,
   ElectronFeedSpan,
@@ -28,7 +30,7 @@ import type {
   NoaaScalesData,
   NoaaScalesPeriod,
   ProtonFlux,
-  SolarProbabilities,
+  SolarForecast,
   SolarRegion,
   SolarWindMag,
   SolarWindPlasma,
@@ -36,6 +38,7 @@ import type {
   XrayFlare,
   XrayFlux,
 } from './types.js';
+import { WATCH_LEVELS } from './types.js';
 
 // ── Constants ──────────────────────────────────────────────────────────────
 
@@ -164,9 +167,9 @@ function nullOutNonFiniteTokens(text: string): string {
 }
 
 /** Parse JSON, returning null instead of throwing so a caller can try a repair. */
-function tryParseJson<T>(text: string): { value: T } | null {
+function tryParseJson(text: string): { value: unknown } | null {
   try {
-    return { value: JSON.parse(text) as T };
+    return { value: JSON.parse(text) };
   } catch {
     return null;
   }
@@ -327,12 +330,12 @@ async function requestBody(
 }
 
 /** Fetch and parse a JSON feed, through the shared retry-plus-classify funnel. */
-function fetchFeed<T>(
+function fetchFeed(
   path: string,
   ctx: Context,
   userAgent: string,
   options?: FeedFetchOptions,
-): Promise<T> {
+): Promise<unknown> {
   return withFeedClassification(
     path,
     ctx,
@@ -345,7 +348,7 @@ function fetchFeed<T>(
         );
       }
       try {
-        return JSON.parse(text) as T;
+        return JSON.parse(text);
       } catch (err) {
         // A bare NaN/Infinity token is a lexical error: the parse aborts before any
         // value exists, so a reviver can never reach it. Repair only a body that has
@@ -353,7 +356,7 @@ function fetchFeed<T>(
         // reach 4.5 MB.
         const repaired = nullOutNonFiniteTokens(text);
         if (repaired !== text) {
-          const parsed = tryParseJson<T>(repaired);
+          const parsed = tryParseJson(repaired);
           if (parsed) return parsed.value;
         }
         throw serviceUnavailable(
@@ -464,30 +467,11 @@ function scaleLevel(value: unknown): number | null {
 }
 
 /**
- * Normalize a SWPC time tag string to explicit ISO 8601 UTC (always ends in 'Z').
- * SWPC emits two Z-less shapes: solar-wind and alert bodies use space-separated
- * "YYYY-MM-DD HH:MM:SS.mmm", while the Kp feeds use T-separated
- * "YYYY-MM-DDTHH:MM:SS". Neither carries a UTC designator, so `new Date(tag)`
- * interprets them as local time and corrupts all time-based filtering.
- * Short-circuits only when the value already ends in 'Z' (or isn't a string);
- * otherwise swaps the date/time space for 'T' (a no-op when already 'T'-separated)
- * and appends 'Z'.
- */
-function normalizeSwpcTime(tag: string): string {
-  if (typeof tag !== 'string' || tag.endsWith('Z')) return tag;
-  return `${tag.replace(' ', 'T')}Z`;
-}
-
-/**
  * Comparator ordering records oldest-first on one explicit-UTC ISO 8601 field —
  * lexicographic compare is chronological once every tag ends in 'Z'.
  *
- * Every series this service emits is oldest-first regardless of the order upstream
- * serves it — the RTSW and F10.7 feeds both serve newest-first — so ordering is an
- * invariant of the domain types rather than an accident of the feed. Each series names
- * its own key: solar-wind records carry `timeTag`, a flare event carries no tag of its
- * own and keys on `beginTime` (the feed's `time_tag` equals `begin_time` on every
- * record), and an F10.7 report keys on `observedTime`.
+ * RTSW serves newest-first. Solar-wind records carry `timeTag`, while a flare
+ * event keys on `beginTime` (the feed's `time_tag` equals `begin_time`).
  */
 function byIsoAscending<K extends string>(
   key: K,
@@ -552,11 +536,11 @@ function formatValidUtcDate(year: number, month: number, day: number): string | 
 }
 
 /**
- * Parse a provisional 1-minute estimated Kp value in `[0, 9]`, treating `0` as a valid
+ * Parse a 1-minute or 3-hour JSON Kp value in `[0, 9]`, treating `0` as a valid
  * quiet measurement and rejecting null, NaN, `-9999`, negatives, values `> 9`, and
  * non-numeric types.
  */
-function parseValidEstimatedKp(value: unknown): number | null {
+function parseKp(value: unknown): number | null {
   if (value == null) return null;
   const n =
     typeof value === 'number'
@@ -869,25 +853,23 @@ const ORIGINAL_ISSUE_TIME_RE = /^Original\s+Issue\s+Time:\s*([^\r\n]+)/im;
 const SUPERSEDES_RE = /^THIS\s+SUPERSEDES\b/im;
 
 /**
- * Matches the header above a Watch's per-day storm outlook, consuming the rest of its
- * line so the entry scan starts on the first day line. A cancellation states its days
+ * Matches the header above a Watch's per-day storm outlook. A cancellation states its days
  * under "Cancelled Level Predicted:", which deliberately does not match — that list
  * describes what was called off, not a period the product covers.
  */
-const PREDICTED_DAY_HEADER_RE = /^Highest\s+Storm\s+Level\s+Predicted\s+by\s+Day:[^\n]*\n/im;
+const PREDICTED_DAY_HEADER_RE =
+  /^Highest[ \t]+Storm[ \t]+Level[ \t]+Predicted[ \t]+by[ \t]+Day:[ \t]*\n/im;
 
 /**
- * Matches one "<Mon> <DD>:  <Level> (<Descriptor>)" entry of a predicted-day line.
- * The colon must follow the day with no space: the cancellation list writes
- * "Sep 08  : None (Bellow G1)", a second guard against parsing one.
+ * Accept date placeholders and malformed day numbers as entries so the first
+ * bad date doesn't hide its siblings. Don't admit prose labels such as
+ * "Potential Impacts:" or consume the next date when the level is missing.
  */
-const PREDICTED_DAY_ENTRY_RE = /\b([A-Za-z]{3})\s+(\d{1,2}):\s+(\S+)/g;
-
-/** The level SWPC writes for a day it forecasts no storm on. */
-const NO_STORM_LEVEL = 'none';
+const PREDICTED_DAY_ENTRY_RE =
+  /(?:^|[ \t])(?:([^\s:]+)[ \t]+([^\s:]+)|[?-]+):(?:[ \t]*(G\d|None)(?=[ \t]|$))?/gi;
 
 /**
- * Matches a K-index Alert's "Threshold Reached:" line ("YYYY Mon DD HHMM UTC").
+ * Matches a "Threshold Reached:" line ("YYYY Mon DD HHMM UTC").
  * Line-anchored with bounded tokens and horizontal whitespace only so backtracking
  * stays linear and matches never cross a line break.
  */
@@ -973,56 +955,62 @@ function parseValidity(message: string, labelRe: RegExp): string | null {
 }
 
 /**
- * Derive a validity end from a Watch's "Highest Storm Level Predicted by Day:" list,
- * as ISO 8601 UTC. No `WAT*` product carries a validity label, so this list is the
- * only thing in the body that states how far the Watch reaches — without it, every
- * Watch's end reads as unknown and an elapsed-end filter can never drop one.
- *
- * The end is the *end* of the last listed UTC day whose level is not "None", expressed
- * as the start of the following day. A trailing "None" day forecasts quiet rather than
- * extending coverage, so taking the last listed day instead over-extends by a full day
- * on most live Watches; a list that is "None" throughout covers nothing and yields null.
- *
- * The list states no year. It is taken from `issueDatetime`, rolled forward for a
- * January day listed by a December Watch — the only boundary a forward-looking
- * three-day outlook can cross.
- *
- * Returns null when the body carries no such list, when its days are all quiet, or when
- * the issue time cannot be read (there is then no year to resolve the days against).
+ * Watch dates omit the year. January in a December outlook is the only year
+ * boundary a forward-looking three-day Watch can cross.
  */
-function parsePredictedDayEnd(message: string, issueDatetime: string): string | null {
+function parsePredictedDays(
+  message: string,
+  issueDatetime: string,
+): SpaceWeatherAlert['predictedDays'] {
   const header = message.match(PREDICTED_DAY_HEADER_RE);
-  if (header?.index === undefined) return null;
-
-  const issueMs = Date.parse(issueDatetime);
-  if (Number.isNaN(issueMs)) return null;
-  const issued = new Date(issueMs);
-
-  let lastStormDay: { month: number; day: number } | null = null;
-  // Day entries sit on the line(s) directly after the header, with no blank line before
-  // whatever follows them (a live Watch runs straight into its supersede line), so the
-  // scan stops at the first line carrying no entry rather than at a paragraph break.
+  if (header?.index === undefined) return [];
+  const issued = new Date(issueDatetime);
+  const days: SpaceWeatherAlert['predictedDays'] = [];
+  // SWPC starts the next field immediately after the last day line, without a blank line.
   for (const line of message.slice(header.index + header[0].length).split('\n')) {
-    const entries = [...line.matchAll(PREDICTED_DAY_ENTRY_RE)];
-    if (entries.length === 0) break;
-    for (const [, monthAbbr, dayRaw, level] of entries) {
-      if (!(monthAbbr && dayRaw && level)) continue;
+    const row = line.trimStart();
+    if (row.search(PREDICTED_DAY_ENTRY_RE) !== 0) break;
+    for (const [, monthAbbr, dayRaw, token] of row.matchAll(PREDICTED_DAY_ENTRY_RE)) {
+      if (!monthAbbr || !dayRaw) continue;
       const month = SWPC_MONTHS.get(monthAbbr.toLowerCase());
-      if (!month || level.toLowerCase() === NO_STORM_LEVEL) continue;
-      lastStormDay = { month: Number(month), day: Number(dayRaw) };
+      const hasDay = /^\d{1,2}$/.test(dayRaw);
+      // A day placeholder can follow a missing month. Prose labels end the outlook.
+      if (!month && !hasDay && !/^[?-]+$/.test(dayRaw)) return days;
+      if (!month || !hasDay) continue;
+      const year =
+        issued.getUTCFullYear() + (issued.getUTCMonth() === 11 && month === '01' ? 1 : 0);
+      const date = formatValidUtcDate(year, Number(month), Number(dayRaw));
+      if (!date) continue;
+      const normalized = token?.toLowerCase();
+      const level = WATCH_LEVELS.find((candidate) => candidate.toLowerCase() === normalized);
+      days.push({ date, level: level ?? null });
     }
   }
-  if (!lastStormDay) return null;
+  return days;
+}
 
-  const year =
-    issued.getUTCMonth() + 1 === 12 && lastStormDay.month === 1
-      ? issued.getUTCFullYear() + 1
-      : issued.getUTCFullYear();
-  // Date.UTC rolls a day past the month's length into the next month — and a December
-  // 32nd into the next year — so the day-after arithmetic needs no calendar guard.
-  const end = new Date(Date.UTC(year, lastStormDay.month - 1, lastStormDay.day + 1));
-  // Match the label-parsed values, which carry no milliseconds.
+/** Quiet and unreadable days do not extend coverage past the last stated storm. */
+function predictedDayEnd(days: SpaceWeatherAlert['predictedDays']): string | null {
+  const storm = days.findLast(({ level }) => level !== null && level !== 'None');
+  if (!storm) return null;
+  const end = new Date(storm.date);
+  end.setUTCDate(end.getUTCDate() + 1);
   return end.toISOString().replace(/\.000Z$/, 'Z');
+}
+
+/** Crossing times are independent of synoptic periods, including on electron Alerts. */
+function parseThresholdReached(message: string): string | null {
+  const threshold = message.match(THRESHOLD_REACHED_RE);
+  if (!threshold) return null;
+  const [, year, monthAbbr, day, clock] = threshold;
+  if (!(year && monthAbbr && day && clock)) return null;
+  const month = SWPC_MONTHS.get(monthAbbr.toLowerCase());
+  if (!month) return null;
+  const date = formatValidUtcDate(Number(year), Number(month), Number(day));
+  const hour = clock.slice(0, 2);
+  const minute = clock.slice(2);
+  if (!date || Number(hour) > 23 || Number(minute) > 59) return null;
+  return `${date}T${hour}:${minute}:00Z`;
 }
 
 /**
@@ -1033,43 +1021,13 @@ function parsePredictedDayEnd(message: string, issueDatetime: string): string | 
  * The date comes from "Threshold Reached:" rather than `issueDatetime`: SWPC can issue
  * an Alert minutes after its synoptic period ends (crossing UTC midnight on
  * `2100-2400`), so reading the issue date would over-extend by 24 hours. `24:00` rolls
- * to `00:00:00Z` the next UTC day via `Date.UTC` (handling month, year, and leap-year
- * boundaries). Returns null when either line is absent, the calendar date wraps (e.g.
- * Feb 30), the threshold clock is out of range, or the period bounds are invalid or not
- * strictly increasing.
+ * to midnight on the next UTC day. Both lines must be valid.
  */
-function parseSynopticPeriodEnd(message: string): string | null {
-  const threshold = message.match(THRESHOLD_REACHED_RE);
+function parseSynopticPeriodEnd(message: string, thresholdReachedAt: string | null): string | null {
+  if (!thresholdReachedAt) return null;
   const period = message.match(SYNOPTIC_PERIOD_RE);
-  if (!(threshold && period)) return null;
-
-  const [, yearRaw, monthAbbr, dayRaw, thresholdTimeRaw] = threshold;
+  if (!period) return null;
   const [, startHRaw, startMRaw, endHRaw, endMRaw] = period;
-  if (
-    !(
-      yearRaw &&
-      monthAbbr &&
-      dayRaw &&
-      thresholdTimeRaw &&
-      startHRaw &&
-      startMRaw &&
-      endHRaw &&
-      endMRaw
-    )
-  ) {
-    return null;
-  }
-
-  const monthStr = SWPC_MONTHS.get(monthAbbr.toLowerCase());
-  if (!monthStr) return null;
-
-  const year = Number(yearRaw);
-  const month = Number(monthStr);
-  const day = Number(dayRaw);
-  const thresholdH = Number(thresholdTimeRaw.slice(0, 2));
-  const thresholdM = Number(thresholdTimeRaw.slice(2, 4));
-  if (thresholdH > 23 || thresholdM > 59) return null;
-  if (!formatValidUtcDate(year, month, day)) return null;
 
   const startH = Number(startHRaw);
   const startM = Number(startMRaw);
@@ -1084,116 +1042,12 @@ function parseSynopticPeriodEnd(message: string): string | null {
   const endMinutes = endH * 60 + endM;
   if (endMinutes <= startMinutes) return null;
 
-  const end = new Date(Date.UTC(year, month - 1, day, endH, endM));
+  const end = new Date(thresholdReachedAt);
+  end.setUTCHours(endH, endM);
   return end.toISOString().replace(/\.000Z$/, 'Z');
 }
 
-// ── Raw feed types ─────────────────────────────────────────────────────────
-
-/**
- * One category entry of a `noaa-scales.json` period. Which fields are present varies
- * by category and period. R and S forecast entries carry probabilities with null
- * levels. The latest observations and forecast G may also have unissued levels.
- */
-interface RawScaleEntry {
-  MajorProb?: string | number | null;
-  MinorProb?: string | number | null;
-  Prob?: string | number | null;
-  Scale: string | number | null;
-  Text: string | null;
-}
-
-interface RawScalesPeriod {
-  DateStamp: string;
-  G: RawScaleEntry;
-  R: RawScaleEntry;
-  S: RawScaleEntry;
-  TimeStamp: string;
-}
-
-/** A bin can arrive with its Kp absent, null, or a bare `NaN` (repaired to null). */
-interface RawKpObserved {
-  a_running: number | string | null;
-  Kp?: number | string | null;
-  station_count: number | string | null;
-  time_tag: string;
-}
-
-interface RawKpForecast {
-  kp?: number | string | null;
-  noaa_scale: string | null;
-  observed: string;
-  time_tag: string;
-}
-
-interface RawAuroraFeed {
-  coordinates: [number, number, number][];
-  'Data Format': string;
-  'Forecast Time': string;
-  'Observation Time': string;
-}
-
-/**
- * One record of the RTSW (Real-Time Solar Wind) plasma feed. The feed interleaves
- * every reporting spacecraft — only records with `active: true` come from the one
- * SWPC currently treats as authoritative. Numeric fields arrive as numbers.
- * Fields the tools don't map (alpha particles, GSE/GSM velocity vectors, per-sensor
- * quality flags) are omitted from this type.
- */
-interface RawRtswWind {
-  active: boolean;
-  proton_density: number | null;
-  proton_speed: number | null;
-  proton_temperature: number | null;
-  source: string;
-  time_tag: string;
-}
-
-/**
- * One record of the RTSW magnetic field feed. Same interleaved-spacecraft shape as
- * {@link RawRtswWind}; `bt`/`b*_gsm` names already match the domain type.
- */
-interface RawRtswMag {
-  active: boolean;
-  bt: number | null;
-  bx_gsm: number | null;
-  by_gsm: number | null;
-  bz_gsm: number | null;
-  source: string;
-  time_tag: string;
-}
-
-/**
- * One record of the GOES X-ray flux feed. `flux` reads null when SWPC sent a bare `NaN`
- * token, which `fetchFeed` repairs to null (#25).
- */
-interface RawXrayFlux {
-  energy: string;
-  flux: number | null;
-  observed_flux: number;
-  satellite: number;
-  time_tag: string;
-}
-
-/**
- * One record of the GOES X-ray flare feed — one discrete flare event, published at
- * onset. All twelve keys are present on every record, so sparsity arrives as `null`
- * rather than an absent key — the decay pair while a flare is in progress, and the peak
- * triple on a completed flare SWPC recorded no peak for. `max_ratio`, `max_ratio_time`,
- * and `current_int_xrlong` are carried by the feed but deliberately unmapped (see
- * {@link XrayFlare}).
- */
-interface RawXrayFlare {
-  begin_class: string;
-  begin_time: string;
-  end_class: string | null;
-  end_time: string | null;
-  max_class: string | null;
-  max_time: string | null;
-  max_xrlong: number | null;
-  satellite: number;
-  time_tag: string;
-}
+// ── Edited events ─────────────────────────────────────────────────────────
 
 /**
  * An edited-events `begin_datetime` down to its minute: a date, then a T- or
@@ -1230,88 +1084,11 @@ function flareRegionKey(observatory: string, beginIso: string): string {
   return `${observatory}|${beginIso.slice(0, 16)}`;
 }
 
-/**
- * One record of the F10.7 cm radio flux feed. Three per UTC day; `avg_begin_date`,
- * `ninety_day_mean`, and `rec_count` are populated only on the Noon record.
- * `frequency` is 2800 on every record and is not mapped.
- */
-interface RawF107 {
-  flux: number;
-  ninety_day_mean: number | null;
-  reporting_schedule: string;
-  time_tag: string;
-}
-
-/**
- * One record of the solar regions feed. `area`, `spot_class`, `number_spots`, and
- * `mag_class` are null together on a spotless region; the three `*_xray_events` counts
- * and `first_date` (T-separated, no `Z`) are populated on every record. Fields the tool
- * does not map (`extent`, `mag_string`, `status`, the impulse and proton tallies,
- * Carrington longitudes) are omitted from this type.
- */
-interface RawSolarRegion {
-  area: number | null;
-  c_flare_probability: number | string | null;
-  c_xray_events: number;
-  first_date: string;
-  // latitude and longitude are returned as bare integers in the live feed
-  // (e.g. 17, -5), not as heliographic strings like "N17", "S05".
-  // Both can be null in tombstone entries for recently-exited regions.
-  latitude: number | string | null;
-  location: string | null;
-  longitude: number | string | null;
-  m_flare_probability: number | string | null;
-  m_xray_events: number;
-  mag_class: string | null;
-  number_spots: number | null;
-  observed_date: string;
-  proton_probability: number | string | null;
-  region: number;
-  spot_class: string | null;
-  x_flare_probability: number | string | null;
-  x_xray_events: number;
-}
-
-/**
- * One entry of the solar probabilities archive. A probability SWPC did not publish
- * arrives as null, or as an absent key for a day-two or day-three column.
- */
-interface RawSolarProbs {
-  '10mev_protons_1_day': number | string | null;
-  '10mev_protons_2_day'?: number | string | null;
-  '10mev_protons_3_day'?: number | string | null;
-  c_class_1_day: number | string | null;
-  c_class_2_day?: number | string | null;
-  c_class_3_day?: number | string | null;
-  date: string;
-  m_class_1_day: number | string | null;
-  m_class_2_day?: number | string | null;
-  m_class_3_day?: number | string | null;
-  x_class_1_day: number | string | null;
-  x_class_2_day?: number | string | null;
-  x_class_3_day?: number | string | null;
-}
-
-/** One record of the GOES integral proton feed; `flux` is null where `fetchFeed` repaired a `NaN`. */
-interface RawProtonFlux {
-  energy: string;
-  flux: number | null;
-  satellite: number;
-  time_tag: string;
-}
-
-/** One record of the GOES integral electron feed; `flux` is null where `fetchFeed` repaired a `NaN`. */
-interface RawElectronFlux {
-  energy: string;
-  flux: number | null;
-  satellite: number;
-  time_tag: string;
-}
-
-interface RawAlert {
-  issue_datetime: string;
-  message: string;
-  product_id: string;
+/** Validate before filtering: a legitimate empty selection and a bad document are distinct. */
+function checkRows(path: string, ctx: Context, total: number, valid: number): void {
+  if (valid === total) return;
+  if (!valid) throw feedFailure('feed_moved', `SWPC feed ${path} carried no valid records.`, path);
+  ctx.log.warning('Skipped malformed SWPC records', { path, skipped: total - valid });
 }
 
 // ── SpaceWeatherService ─────────────────────────────────────────────────────
@@ -1330,12 +1107,45 @@ export class SpaceWeatherService {
     this.userAgent = buildUserAgent(config.mcpServerVersion);
   }
 
+  /** A parsed but unrecognizable product fails once, outside the retry ladder. */
+  private async fetchRows<T>(path: string, ctx: Context, schema: z.ZodType<T>): Promise<T[]> {
+    const body = await fetchFeed(path, ctx, this.userAgent);
+    if (!Array.isArray(body))
+      throw feedFailure('feed_moved', `SWPC feed ${path} did not return an array.`, path);
+    const rows: T[] = [];
+    for (const entry of body) {
+      const parsed = schema.safeParse(entry);
+      if (parsed.success) rows.push(parsed.data);
+    }
+    checkRows(path, ctx, body.length, rows.length);
+    return rows;
+  }
+
+  /** Global D-RAP 1 dB frequency at the nearest grid cell. Check the shape outside the retry loop. */
+  async getHfAbsorption(ctx: Context, latitude: number, longitude: number) {
+    const path = '/text/drap_global_frequencies.txt';
+    const text = await fetchText(path, ctx, this.userAgent);
+    const point = parseDrapPoint(text, latitude, longitude);
+    if (!point) {
+      throw feedFailure(
+        'feed_moved',
+        'SWPC D-RAP product lacks a valid UTC timestamp or a complete frequency grid.',
+        path,
+      );
+    }
+    return point;
+  }
+
   // ── NOAA Scales ────────────────────────────────────────────────────────
 
   /** Fetch latest observed levels, rolling 24-hour observed maxima, and the 3-day forecast. */
   async getNoaaScales(ctx: Context): Promise<NoaaScalesData> {
     const path = '/products/noaa-scales.json';
-    const raw = await fetchFeed<Record<string, RawScalesPeriod>>(path, ctx, this.userAgent);
+    const parsed = swpcProducts.scales.safeParse(await fetchFeed(path, ctx, this.userAgent));
+    if (!parsed.success)
+      throw feedFailure('feed_moved', 'SWPC scales feed did not return a valid period map.', path);
+    const raw = parsed.data;
+    type RawScalesPeriod = NonNullable<(typeof raw)['0']>;
 
     // A required level slot carries a whole number 0–5 or an explicit null; anything
     // else is a shape break, not an unissued level.
@@ -1355,7 +1165,7 @@ export class SpaceWeatherService {
       );
     };
     /** A descriptor belongs to an issued level; an unissued one carries none. */
-    const descriptor = (scale: number | null, entry: RawScaleEntry | undefined) =>
+    const descriptor = (scale: number | null, entry: RawScalesPeriod['G']) =>
       scale === null ? null : (entry?.Text ?? null);
     const normalizePeriod = (r: RawScalesPeriod, key?: '0' | '1' | '2' | '3'): NoaaScalesPeriod => {
       // Key "0" and forecast G levels are required. Key "-1" and forecast R/S levels are
@@ -1442,21 +1252,21 @@ export class SpaceWeatherService {
 
   /** Fetch observed Kp index history (~7-day JSON product). */
   async getKpObserved(ctx: Context): Promise<KpObservation[]> {
-    const raw = await fetchFeed<RawKpObserved[]>(
+    const raw = await this.fetchRows(
       '/products/noaa-planetary-k-index.json',
       ctx,
-      this.userAgent,
+      swpcProducts.observed,
     );
     return raw.map((r): KpObservation => {
       const bin = {
-        timeTag: normalizeSwpcTime(r.time_tag),
+        timeTag: r.time_tag,
         aRunning: parseNum(r.a_running),
         stationCount: parseNum(r.station_count),
         source: 'noaa-planetary-k-index' as const,
       };
       // A bin without a value stays a bin without a value: reading it as Kp 0 would
       // report a measured quiet G0 for an interval nothing was measured in.
-      const kp = parseNum(r.Kp);
+      const kp = parseKp(r.Kp);
       if (kp === null) return { ...bin, kp: null, gScale: null, auroraLatitude: null };
       const gScale = kpToGScale(kp);
       return { ...bin, kp, gScale, auroraLatitude: gScaleToAuroraLatitude(gScale) };
@@ -1476,7 +1286,7 @@ export class SpaceWeatherService {
       path,
       ctx,
       'SWPC 1-minute Kp feed unavailable; estimatedKp omitted',
-      () => fetchFeed<unknown>(path, ctx, this.userAgent, { maxRetries: 0 }),
+      () => fetchFeed(path, ctx, this.userAgent, { maxRetries: 0 }),
     );
     if (!fetched.ok) return fetched.result;
 
@@ -1494,7 +1304,7 @@ export class SpaceWeatherService {
 
     let newest: { estimatedKp: number; timeTag: string } | null = null;
     for (const record of parsed.data) {
-      const kp = parseValidEstimatedKp(record.estimated_kp);
+      const kp = parseKp(record.estimated_kp);
       if (kp === null) continue;
       const timeTag = normalizeSwpcTime(record.time_tag);
       if (newest === null || timeTag >= newest.timeTag) {
@@ -1572,14 +1382,14 @@ export class SpaceWeatherService {
 
   /** Fetch Kp 3-day forecast. */
   async getKpForecast(ctx: Context): Promise<KpForecast[]> {
-    const raw = await fetchFeed<RawKpForecast[]>(
+    const raw = await this.fetchRows(
       '/products/noaa-planetary-k-index-forecast.json',
       ctx,
-      this.userAgent,
+      swpcProducts.forecast,
     );
     return raw.map((r) => ({
-      timeTag: normalizeSwpcTime(r.time_tag),
-      kp: parseNum(r.kp),
+      timeTag: r.time_tag,
+      kp: parseKp(r.kp),
       observed: r.observed,
       noaaScale: r.noaa_scale ?? null,
     }));
@@ -1589,26 +1399,30 @@ export class SpaceWeatherService {
 
   /** Fetch the latest OVATION aurora forecast grid. */
   async getAuroraForecast(ctx: Context): Promise<AuroraForecastData> {
-    const raw = await fetchFeed<RawAuroraFeed>(
-      '/json/ovation_aurora_latest.json',
-      ctx,
-      this.userAgent,
-    );
+    const path = '/json/ovation_aurora_latest.json';
+    const parsed = swpcProducts.aurora.safeParse(await fetchFeed(path, ctx, this.userAgent));
+    if (
+      !parsed.success ||
+      !Array.isArray(parsed.data.coordinates) ||
+      !parsed.data.coordinates.length
+    )
+      throw feedFailure('feed_moved', 'SWPC OVATION feed lacks a nonempty coordinate grid.', path);
+    const raw = parsed.data;
+    const grid: AuroraForecastData['grid'] = [];
+    // Validate the full OVATION grid as we map it to avoid a second copy of every triple.
+    for (const cell of parsed.data.coordinates) {
+      if (!Array.isArray(cell) || cell.length !== 3 || !cell.every(Number.isFinite)) continue;
+      const [lon, lat, aurora] = cell;
+      // OVATION runs 0–359. Keep 180 in place and wrap the remainder to WGS84.
+      grid.push({ longitude: lon > 180 ? lon - 360 : lon, latitude: lat, auroraPercent: aurora });
+    }
+    checkRows(path, ctx, parsed.data.coordinates.length, grid.length);
     return {
       meta: {
         observationTime: raw['Observation Time'] ?? '',
         forecastTime: raw['Forecast Time'] ?? '',
       },
-      grid: (raw.coordinates ?? []).map(([lon, lat, aurora]) => ({
-        // OVATION grid uses 0–360 longitude. Normalize so user coordinates (WGS84
-        // standard −180..180) map to the same range for nearest-grid-point search.
-        // The result runs −179..180: the 180 column stays put and there is no −180
-        // column, so the search has to compare longitudes with an antimeridian wrap
-        // rather than a raw difference.
-        longitude: lon > 180 ? lon - 360 : lon,
-        latitude: lat,
-        auroraPercent: aurora,
-      })),
+      grid,
     };
   }
 
@@ -1621,11 +1435,11 @@ export class SpaceWeatherService {
    * so `active` is the only discriminating signal.
    */
   async getSolarWindPlasma(ctx: Context): Promise<SolarWindPlasma[]> {
-    const raw = await fetchFeed<RawRtswWind[]>('/json/rtsw/rtsw_wind_1m.json', ctx, this.userAgent);
+    const raw = await this.fetchRows('/json/rtsw/rtsw_wind_1m.json', ctx, swpcProducts.plasma);
     return raw
       .filter((r) => r.active)
       .map((r) => ({
-        timeTag: normalizeSwpcTime(r.time_tag),
+        timeTag: r.time_tag,
         source: r.source,
         densityPerCm3: parseNum(r.proton_density),
         speedKmS: parseNum(r.proton_speed),
@@ -1640,11 +1454,11 @@ export class SpaceWeatherService {
    * {@link SpaceWeatherService.getSolarWindPlasma}.
    */
   async getSolarWindMag(ctx: Context): Promise<SolarWindMag[]> {
-    const raw = await fetchFeed<RawRtswMag[]>('/json/rtsw/rtsw_mag_1m.json', ctx, this.userAgent);
+    const raw = await this.fetchRows('/json/rtsw/rtsw_mag_1m.json', ctx, swpcProducts.magnetic);
     return raw
       .filter((r) => r.active)
       .map((r) => ({
-        timeTag: normalizeSwpcTime(r.time_tag),
+        timeTag: r.time_tag,
         source: r.source,
         bxGsm: parseNum(r.bx_gsm),
         byGsm: parseNum(r.by_gsm),
@@ -1669,10 +1483,10 @@ export class SpaceWeatherService {
    * element is read as the latest reading. Zero and negative readings are real and stay.
    */
   async getXrayFlux(ctx: Context): Promise<XrayFlux[]> {
-    const raw = await fetchFeed<RawXrayFlux[]>(
+    const raw = await this.fetchRows(
       '/json/goes/primary/xrays-6-hour.json',
       ctx,
-      this.userAgent,
+      swpcProducts.flux,
     );
     return raw.flatMap((r) => {
       const fluxWm2 = parseNum(r.flux);
@@ -1691,16 +1505,16 @@ export class SpaceWeatherService {
    * accident of the feed.
    */
   async getXrayFlares(ctx: Context): Promise<XrayFlare[]> {
-    const raw = await fetchFeed<RawXrayFlare[]>(
+    const raw = await this.fetchRows(
       '/json/goes/primary/xray-flares-7-day.json',
       ctx,
-      this.userAgent,
+      swpcProducts.flare,
     );
     return raw
       .map((r) => ({
-        beginTime: normalizeSwpcTime(r.begin_time),
-        maxTime: r.max_time == null ? null : normalizeSwpcTime(r.max_time),
-        endTime: r.end_time == null ? null : normalizeSwpcTime(r.end_time),
+        beginTime: r.begin_time,
+        maxTime: r.max_time ?? null,
+        endTime: r.end_time ?? null,
         beginClass: r.begin_class,
         maxClass: r.max_class ?? null,
         endClass: r.end_class ?? null,
@@ -1731,7 +1545,7 @@ export class SpaceWeatherService {
       path,
       ctx,
       'SWPC edited events unavailable; flare source regions omitted',
-      () => fetchFeed<unknown>(path, ctx, this.userAgent),
+      () => fetchFeed(path, ctx, this.userAgent),
     );
     if (!fetched.ok) return fetched.result;
 
@@ -1786,32 +1600,32 @@ export class SpaceWeatherService {
    * depend on the order upstream serves.
    */
   async getF107(ctx: Context): Promise<F107Observation | null> {
-    const raw = await fetchFeed<RawF107[]>('/json/f107_cm_flux.json', ctx, this.userAgent);
-    const noonReports = raw
-      .filter((r) => r.reporting_schedule === 'Noon')
-      .map((r) => ({
-        observedTime: normalizeSwpcTime(r.time_tag),
-        fluxSfu: r.flux,
-        ninetyDayMeanSfu: parseNum(r.ninety_day_mean),
-        reportingSchedule: r.reporting_schedule,
-      }))
-      .sort(byIsoAscending('observedTime'));
-    // Sorted oldest-first, so the last element is the latest Noon report. Ordered by
-    // time rather than read off a position: the feed serves newest-first today, and
-    // its index 0 is usually that day's Morning or Afternoon report.
-    return noonReports.at(-1) ?? null;
+    const raw = await this.fetchRows('/json/f107_cm_flux.json', ctx, swpcProducts.f107);
+    let latest: (typeof raw)[number] | undefined;
+    for (const row of raw) {
+      if (row.reporting_schedule === 'Noon' && (!latest || row.time_tag >= latest.time_tag)) {
+        latest = row;
+      }
+    }
+    if (!latest) return null;
+    return {
+      observedTime: latest.time_tag,
+      fluxSfu: latest.flux,
+      ninetyDayMeanSfu: parseNum(latest.ninety_day_mean),
+      reportingSchedule: latest.reporting_schedule,
+    };
   }
 
   /** Fetch active solar regions (most recent observed date only). */
   async getSolarRegions(ctx: Context): Promise<SolarRegion[]> {
-    const raw = await fetchFeed<RawSolarRegion[]>('/json/solar_regions.json', ctx, this.userAgent);
+    const raw = await this.fetchRows('/json/solar_regions.json', ctx, swpcProducts.region);
     // The feed contains ~30 days of region history in reverse-chrono order.
     // Filter to the most recent observed_date to return only currently active regions.
     const mostRecentDate = raw.length > 0 ? raw[0]?.observed_date : null;
     return raw
       .filter(
         // most recent date only, skip tombstones
-        (r): r is RawSolarRegion & { location: string } =>
+        (r): r is Extract<typeof r, { location: string }> =>
           r.location != null && r.observed_date === mostRecentDate,
       )
       .map((r) => {
@@ -1833,7 +1647,7 @@ export class SpaceWeatherService {
           cFlareCount: r.c_xray_events,
           mFlareCount: r.m_xray_events,
           xFlareCount: r.x_xray_events,
-          firstObserved: normalizeSwpcTime(r.first_date),
+          firstObserved: r.first_date,
           // A probability SWPC left unpublished stays null: a 0 would read as a forecast.
           cFlareProbability: parseNum(r.c_flare_probability),
           mFlareProbability: parseNum(r.m_flare_probability),
@@ -1843,38 +1657,36 @@ export class SpaceWeatherService {
       });
   }
 
-  /** Fetch solar flare probabilities (3-day forward outlook from the latest issued entry). */
-  async getSolarProbabilities(ctx: Context): Promise<SolarProbabilities[]> {
-    const raw = await fetchFeed<RawSolarProbs[]>(
+  /** Expand the newest completed UTC archive day, even if the feed has fallen behind. */
+  async getSolarProbabilities(ctx: Context): Promise<SolarForecast> {
+    const raw = await this.fetchRows(
       '/json/solar_probabilities.json',
       ctx,
-      this.userAgent,
+      swpcProducts.probabilities,
     );
-    // The feed is a 30-entry reverse-chrono archive of daily forecasts.
-    // Each entry embeds a 3-day outlook via _1_day / _2_day / _3_day columns.
-    // Take only the most recent entry (index 0) and expand its 3-day outlook
-    // into three records, advancing the date by 0, 1, and 2 days respectively.
-    const latest = raw[0];
-    if (!latest) return [];
-    // Normalize to UTC: the date field is "2026-06-04T00:00:00" without a 'Z',
-    // so new Date() would interpret it as local time. Append 'Z' to force UTC.
-    const rawDate = latest.date.endsWith('Z') ? latest.date : `${latest.date}Z`;
-    // Advance the epoch by whole UTC days. `setDate`/`getDate` read the process
-    // timezone's calendar, so a window crossing a DST transition there shifts the
-    // emitted instant by the offset change — duplicating one forecast day at a
-    // spring-forward and dropping every date off midnight UTC at a fall-back.
-    const baseMs = new Date(rawDate).getTime();
-    return [0, 1, 2].map((dayOffset) => {
-      const date = new Date(baseMs + dayOffset * 86_400_000);
-      const suffix = dayOffset === 0 ? '1_day' : dayOffset === 1 ? '2_day' : '3_day';
+    /**
+     * Today's row can still change. Completed rows match the following day's
+     * 12:30 UTC outlook, so column 1 starts at the next UTC midnight (#82).
+     */
+    const today = new Date(Date.now()).toISOString().slice(0, 10);
+    let latest: (typeof raw)[number] | undefined;
+    for (const row of raw) {
+      if (row.date < today && (!latest || row.date > latest.date)) latest = row;
+    }
+    if (!latest) return { probabilities: [], polarCapAbsorption: null };
+    // UTC date-only parsing and fixed day lengths keep local DST out of the forecast.
+    const baseMs = Date.parse(latest.date.slice(0, 10));
+    const probabilities = ([1, 2, 3] as const).map((day) => {
+      const date = new Date(baseMs + day * 86_400_000);
+      const suffix = `${day}_day` as const;
       // Parse each probability once, then expose it under both the legacy
       // date-specific name and the date-neutral alias (#16) so the two never drift.
       // A value SWPC did not publish — null, or a day column the entry omits — stays
       // null under both names: a 0 would read as a forecaster's assessment.
-      const cClass = parseNum(latest[`c_class_${suffix}` as keyof RawSolarProbs]);
-      const mClass = parseNum(latest[`m_class_${suffix}` as keyof RawSolarProbs]);
-      const xClass = parseNum(latest[`x_class_${suffix}` as keyof RawSolarProbs]);
-      const protons = parseNum(latest[`10mev_protons_${suffix}` as keyof RawSolarProbs]);
+      const cClass = parseNum(latest[`c_class_${suffix}`]);
+      const mClass = parseNum(latest[`m_class_${suffix}`]);
+      const xClass = parseNum(latest[`x_class_${suffix}`]);
+      const protons = parseNum(latest[`10mev_protons_${suffix}`]);
       return {
         date: date.toISOString(),
         cClass1Day: cClass,
@@ -1887,6 +1699,8 @@ export class SpaceWeatherService {
         protonEventProbability: protons,
       };
     });
+    const flag = latest.polar_cap_absorption;
+    return { probabilities, polarCapAbsorption: flag?.trim() ? flag : null };
   }
 
   /**
@@ -1897,10 +1711,10 @@ export class SpaceWeatherService {
    * from — is the newest one SWPC actually measured, however old.
    */
   async getProtonFlux(ctx: Context): Promise<ProtonFlux[]> {
-    const raw = await fetchFeed<RawProtonFlux[]>(
+    const raw = await this.fetchRows(
       '/json/goes/primary/integral-protons-plot-3-day.json',
       ctx,
-      this.userAgent,
+      swpcProducts.flux,
     );
     return raw.flatMap((r) => {
       const fluxPfu = parseNum(r.flux);
@@ -1916,34 +1730,21 @@ export class SpaceWeatherService {
    *
    * Keeps only `>=2 MeV` records with a finite, non-negative flux (dropping `null`,
    * repaired `NaN`/`Infinity`, `-9999`, and negative sensor fills while preserving `0`).
-   * The `1-day` and `3-day` feeds are byte-identical tails of `7-day`, so callers pick
-   * one span per request and derive both latest reading and window stats from it.
+   * The spans can update at different times. Read the latest flux and the
+   * window from the same product so both describe the same snapshot.
    */
   async getElectronFlux(ctx: Context, span: ElectronFeedSpan = '1-day'): Promise<ElectronFlux[]> {
     const path = `/json/goes/primary/integral-electrons-${span}.json`;
-    const raw = await fetchFeed<unknown>(path, ctx, this.userAgent);
-    if (!Array.isArray(raw)) {
-      throw feedFailure('feed_moved', 'SWPC electron flux feed did not return an array.', path);
-    }
+    const raw = await this.fetchRows(path, ctx, swpcProducts.flux);
     return raw
-      .flatMap((entry) => {
-        if (!entry || typeof entry !== 'object') return [];
-        const r = entry as Partial<RawElectronFlux>;
+      .flatMap((r) => {
         const fluxPfu = parseNum(r.flux);
-        if (
-          r.energy !== '>=2 MeV' ||
-          typeof r.time_tag !== 'string' ||
-          !r.time_tag.trim() ||
-          typeof r.satellite !== 'number' ||
-          !Number.isFinite(r.satellite) ||
-          fluxPfu === null ||
-          fluxPfu < 0
-        ) {
+        if (r.energy !== '>=2 MeV' || fluxPfu === null || fluxPfu < 0) {
           return [];
         }
         return [
           {
-            timeTag: normalizeSwpcTime(r.time_tag),
+            timeTag: r.time_tag,
             satellite: r.satellite,
             fluxPfu: fluxPfu === 0 ? 0 : fluxPfu,
             energy: r.energy,
@@ -1957,12 +1758,12 @@ export class SpaceWeatherService {
 
   /** Fetch SWPC alerts, watches, and warnings. */
   async getAlerts(ctx: Context): Promise<SpaceWeatherAlert[]> {
-    const raw = await fetchFeed<RawAlert[]>('/products/alerts.json', ctx, this.userAgent);
+    const raw = await this.fetchRows('/products/alerts.json', ctx, swpcProducts.alert);
     return raw.map((r) => {
       const id = r.product_id ?? '';
       // Normalize line endings once: every parse below reads this text, and it is the
       // body callers receive.
-      const message = normalizeLineEndings(r.message ?? '').trim();
+      const message = normalizeLineEndings(r.message).trim();
       // The product_id field in the feed is a 4-char abbreviated code (e.g. "K04W").
       // The full message code (e.g. "WARK04") lives in the message body as:
       //   "Space Weather Message Code: WARK04"
@@ -1973,13 +1774,12 @@ export class SpaceWeatherService {
       // The body's NOAA scale drives both level and phenomenon — the message code's
       // suffix and prefix shape misreport both for most live products.
       const noaaScale = parseNoaaScale(message);
-      // Normalize SWPC's space-separated datetime ("2026-06-06 22:11:17") to ISO 8601 so
-      // downstream Date comparisons work correctly (the SpaceWeatherAlert.issueDatetime
-      // contract says ISO 8601; raw feed values break string comparisons with ISO cutoffs).
-      // The predicted-day derivation below also reads it, for the year its days omit.
-      const issueDatetime = normalizeSwpcTime(r.issue_datetime ?? '');
+      const issueDatetime = r.issue_datetime;
       const productType = parseProductType(msgCode);
       const cancelled = CANCEL_RE.test(message);
+      const predictedDays =
+        !cancelled && productType === 'Watch' ? parsePredictedDays(message, issueDatetime) : [];
+      const thresholdReachedAt = parseThresholdReached(message);
       return {
         productId: id,
         messageCode: msgCode,
@@ -1992,6 +1792,8 @@ export class SpaceWeatherService {
         cancelsOriginalIssueDatetime: parseValidity(message, ORIGINAL_ISSUE_TIME_RE),
         continuesSerialNumber: parseContinuesSerial(message),
         supersedes: SUPERSEDES_RE.test(message),
+        predictedDays,
+        thresholdReachedAt,
         issueDatetime,
         message,
         phenomenon: parsePhenomenon(msgCode, noaaScale),
@@ -2006,8 +1808,10 @@ export class SpaceWeatherService {
         // Threshold Reached UTC date. A stated label always wins over derivation.
         validTo:
           parseValidity(message, /(?:Valid\s+To|Now\s+Valid\s+Until|End\s+Time):\s*([^\r\n]+)/i) ??
-          parsePredictedDayEnd(message, issueDatetime) ??
-          (!cancelled && productType === 'Alert' ? parseSynopticPeriodEnd(message) : null),
+          predictedDayEnd(predictedDays) ??
+          (!cancelled && productType === 'Alert'
+            ? parseSynopticPeriodEnd(message, thresholdReachedAt)
+            : null),
       };
     });
   }

@@ -16,6 +16,56 @@ import type { SolarWindMag, SolarWindPlasma } from '@/services/space-weather/typ
  * 1-minute cadence — stays inside the bound and is returned untouched.
  */
 const REDUCED_SERIES_MAX = 200;
+const MINUTE_MS = 60_000;
+
+/** Check the active spacecraft's one-minute cadence before bucketing can hide or create gaps. */
+function windWindow<T extends { timeTag: string }>(
+  series: readonly T[],
+  label: string,
+  hours: number,
+  nowMs: number,
+) {
+  const cutoffMs = nowMs - hours * 3_600_000;
+  const records: T[] = [];
+  const issues: string[] = [];
+  let previousMs = cutoffMs;
+  let latest: T | null = null;
+  let gapCount = 0;
+  let longestMinutes = 0;
+  let longestInterval = '';
+  for (const record of series) {
+    const ms = Date.parse(record.timeTag);
+    if (!Number.isFinite(ms) || ms < cutoffMs) continue;
+    if (latest === null) {
+      if (ms - cutoffMs > 10 * MINUTE_MS) issues.push('start over 10 min late');
+    } else {
+      const missingMinutes = Math.floor((ms - previousMs) / MINUTE_MS) - 1;
+      if (missingMinutes >= 10) {
+        gapCount++;
+        if (missingMinutes > longestMinutes) {
+          longestMinutes = missingMinutes;
+          longestInterval = `${latest.timeTag} and ${record.timeTag}`;
+        }
+      }
+    }
+    records.push(record);
+    latest = record;
+    previousMs = ms;
+  }
+  const start = records[0]?.timeTag ?? null;
+  if (latest && nowMs - previousMs > 10 * MINUTE_MS) issues.push('end over 10 min early');
+  if (gapCount === 1)
+    issues.push(`1 gap of ${longestMinutes} missing minutes between ${longestInterval}`);
+  if (gapCount > 1)
+    issues.push(
+      `${gapCount} gaps of at least 10 missing minutes, longest ${longestMinutes} min between ${longestInterval}`,
+    );
+  const notice =
+    issues.length && latest
+      ? `Limited ${label} coverage in the requested ${hours}-hour window: ${start} to ${latest.timeTag} (${issues.join(', ')}).`
+      : null;
+  return { records, latest, start, notice };
+}
 
 /**
  * Bound a series to {@link REDUCED_SERIES_MAX} records by bucketing it by record
@@ -68,12 +118,9 @@ const PlasmaSchema = z
   .object({
     timeTag: z.string().describe('ISO 8601 measurement time.'),
     source: z.string().describe('Reporting spacecraft, e.g. "SOLAR1".'),
-    densityPerCm3: z
-      .number()
-      .nullable()
-      .describe('Proton density in particles/cm³; null when missing.'),
-    speedKmS: z.number().nullable().describe('Solar wind speed in km/s; null when missing.'),
-    temperatureK: z.number().nullable().describe('Proton temperature in K; null when missing.'),
+    densityPerCm3: z.number().nullable().describe('Protons/cm³, null if missing.'),
+    speedKmS: z.number().nullable().describe('Wind speed (km/s), null if missing.'),
+    temperatureK: z.number().nullable().describe('Proton temperature (K), null if missing.'),
   })
   .describe('One L1 plasma record.');
 
@@ -81,13 +128,13 @@ const MagSchema = z
   .object({
     timeTag: z.string().describe('ISO 8601 measurement time.'),
     source: z.string().describe('Reporting spacecraft, e.g. "SOLAR1".'),
-    bxGsm: z.number().nullable().describe('Bx, GSM, in nT; null when missing.'),
-    byGsm: z.number().nullable().describe('By, GSM, in nT; null when missing.'),
+    bxGsm: z.number().nullable().describe('GSM Bx (nT), null if missing.'),
+    byGsm: z.number().nullable().describe('GSM By (nT), null if missing.'),
     bzGsm: z
       .number()
       .nullable()
-      .describe('Bz, GSM, in nT; negative (southward) drives storms; null when missing.'),
-    bt: z.number().nullable().describe('Total field Bt in nT; null when missing.'),
+      .describe('GSM Bz (nT), null if missing. Negative (southward) drives storms.'),
+    bt: z.number().nullable().describe('Total field (nT), null if missing.'),
   })
   .describe('One L1 magnetic field record.');
 
@@ -103,32 +150,36 @@ export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
       .max(168)
       .default(3)
       .describe(
-        `Hours of recent solar wind history to return (1–168, default 3). Records update ~every 1 min, but the feed only carries roughly the last 24 hours — a larger window returns the whole feed, not more history, and at the default resolution the returned series stay bounded to 200 records each rather than growing with the window. When a window comes back empty, feedStalenessHours and latestFeedPlasmaTime/latestFeedMagTime report how current the feed actually is.`,
+        `Lookback in hours (1–168, default 3). The feed spans ~24 hours at 1-minute cadence. Larger windows use all available history, still capped at 200 records per series by default. For empty windows check feedStalenessHours and latestFeedPlasmaTime/latestFeedMagTime.`,
       ),
     resolution: z
       .enum(['summary', 'reduced', 'full'])
       .default('reduced')
       .describe(
-        `Detail level of the returned plasma and mag series. "summary" returns both series empty and keeps every headline field — about 2 KB whatever the window. "reduced" (default) bounds each series to at most 200 records: the window is bucketed by record count and one real measurement is emitted per bucket — the bucket's fastest speed for plasma, its most southward Bz for mag — with the newest record in the window always last. A series already inside the bound is returned untouched, so a default 3-hour call is unaffected. "full" returns every record in the window (~1,400 per series over 24 hours, a ~540 KB response). The headline fields — latestPlasma, latestMag, bzStatus, bzMinInWindow, and the window maxima and southward-Bz minutes — are computed from the full window at every resolution.`,
+        `"summary" leaves both arrays empty (~2 KB). "reduced" (default) keeps series of ≤200 records intact, including a typical 3-hour window. Longer series return ≤200 real records: fastest speed (plasma) or most southward Bz (mag) per record-count bucket, plus the newest record last. "full" returns all records (~1,400 per series over 24 hours, ~540 KB). All modes use the full window for coverage, latestPlasma, latestMag, bzStatus, bzMinInWindow, maxima and Bz minute counts.`,
       ),
   }),
   output: z.object({
     plasma: z
       .array(PlasmaSchema)
       .describe(
-        'Plasma records in the window, oldest first. "reduced": at most 200, each its bucket\'s fastest speed, newest last. Empty under "summary".',
+        'Plasma, oldest first. Reduced: ≤200 records (bucket speed peaks plus newest last). Empty in summary.',
       ),
     mag: z
       .array(MagSchema)
       .describe(
-        'Mag records in the window, oldest first. "reduced": at most 200, each its bucket\'s most southward Bz; the last equals latestMag. Empty under "summary".',
+        'Mag, oldest first. Reduced: ≤200 records (bucket Bz minima plus latestMag last). Empty in summary.',
       ),
-    latestPlasma: PlasmaSchema.nullable().describe(
-      'Newest plasma record in the window; null when the window has none.',
-    ),
-    latestMag: MagSchema.nullable().describe(
-      'Newest mag record in the window; null when the window has none.',
-    ),
+    plasmaWindowStart: z
+      .string()
+      .nullable()
+      .describe('First plasma time in the window (UTC), null if empty.'),
+    magWindowStart: z
+      .string()
+      .nullable()
+      .describe('First mag time in the window (UTC), null if empty.'),
+    latestPlasma: PlasmaSchema.nullable().describe('Last plasma record in window, null if empty.'),
+    latestMag: MagSchema.nullable().describe('Last mag record in window, null if empty.'),
     bzStatus: z
       .string()
       .describe(
@@ -136,31 +187,25 @@ export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
       ),
     plasmaCount: z
       .number()
-      .describe(
-        'Records in plasma (plasmaWindowRecords has the pre-reduction total); under "summary", the records the window held.',
-      ),
+      .describe('Emitted plasma count. Summary uses the full plasmaWindowRecords total.'),
     magCount: z
       .number()
-      .describe(
-        'Records in mag (magWindowRecords has the pre-reduction total); under "summary", the records the window held.',
-      ),
-    bzMinInWindow: z
-      .number()
-      .nullable()
-      .describe('Most southward Bz in nT across the whole window; null when it has no Bz.'),
+      .describe('Emitted mag count. Summary uses the full magWindowRecords total.'),
+    bzMinInWindow: z.number().nullable().describe('Full-window minimum Bz (nT), null if absent.'),
     bzMinTimeTag: z
       .string()
       .nullable()
       .describe('ISO 8601 time of bzMinInWindow; null when it is null.'),
+    bzMinutesInWindow: z
+      .number()
+      .describe('One-minute records with measured Bz in the full window, including zero.'),
     bzSouthMinutesInWindow: z
       .number()
-      .describe(
-        'Minutes of Bz < 0: 1-minute mag records across the whole window. Feed gaps are not counted. 0 when none.',
-      ),
+      .describe('Full-window minutes with Bz < 0, excluding gaps. Zero if none.'),
     speedMaxInWindow: z
       .number()
       .nullable()
-      .describe('Peak speed in km/s across the whole window; null when it has no speed.'),
+      .describe('Full-window peak speed (km/s), null if absent.'),
     speedMaxTimeTag: z
       .string()
       .nullable()
@@ -168,23 +213,16 @@ export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
     densityMaxInWindow: z
       .number()
       .nullable()
-      .describe('Peak proton density in particles/cm³ across the whole window; null when none.'),
-    btMaxInWindow: z
-      .number()
-      .nullable()
-      .describe('Peak Bt in nT across the whole window; null when it has no Bt.'),
+      .describe('Full-window peak protons/cm³, null if absent.'),
+    btMaxInWindow: z.number().nullable().describe('Full-window peak Bt (nT), null if absent.'),
     latestFeedPlasmaTime: z
       .string()
       .nullable()
-      .describe(
-        'ISO 8601 time of the newest plasma record in the feed, window aside; null when none.',
-      ),
+      .describe('Latest plasma time in entire feed (ISO 8601), null if absent.'),
     latestFeedMagTime: z
       .string()
       .nullable()
-      .describe(
-        'ISO 8601 time of the newest mag record in the feed, window aside; null when none.',
-      ),
+      .describe('Latest mag time in entire feed (ISO 8601), null if absent.'),
     feedStalenessHours: z
       .number()
       .nullable()
@@ -196,30 +234,24 @@ export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
       .string()
       .optional()
       .describe(
-        'What shaped the response: an empty window (with the newest feed record), series bounded to 200 records, or series omitted under "summary".',
+        'Empty window, edge shortfall >10 min, ≥10 consecutive missing minutes, reduction to ≤200 records or series omitted under "summary".',
       ),
     plasmaBucketRecords: z
       .number()
       .optional()
-      .describe(
-        'Plasma records per emitted record, 1 if untouched. Present only after a reduction.',
-      ),
+      .describe('After reduction only: plasma bucket size, 1 if untouched.'),
     plasmaWindowRecords: z
       .number()
       .optional()
-      .describe(
-        'Plasma records in the window before reduction. Present after a reduction or under "summary".',
-      ),
+      .describe('Plasma total before reduction or summary. Only in those cases.'),
     magBucketRecords: z
       .number()
       .optional()
-      .describe('Mag records per emitted record, 1 if untouched. Present only after a reduction.'),
+      .describe('After reduction only: mag bucket size, 1 if untouched.'),
     magWindowRecords: z
       .number()
       .optional()
-      .describe(
-        'Mag records in the window before reduction. Present after a reduction or under "summary".',
-      ),
+      .describe('Mag total before reduction or summary. Only in those cases.'),
   },
 
   enrichmentTrailer: {
@@ -238,11 +270,11 @@ export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
     {
       reason: 'feed_moved',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'SWPC feed path returns a permanent 4xx (404, 410, 401, 403), a 501, or a redirect the client cannot follow. Fails in one attempt.',
+      when: 'Permanent SWPC 4xx (e.g. 404, 410, 401, 403), 501, redirect the client cannot follow, or malformed required JSON product (wrong shape or no usable rows in a nonempty array). Fails in one attempt.',
       retryable: false,
       thrownBy: 'service',
       recovery:
-        'Retrying will not help — the SWPC feed path no longer resolves or no longer has the expected shape; the feed URL needs updating against SWPC current inventory.',
+        'Retrying will not help. Check the feed path and product format against the current SWPC inventory.',
     },
   ],
 
@@ -258,16 +290,10 @@ export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
     ]);
 
     const nowMs = Date.now();
-    const cutoffMs = nowMs - input.window_hours * 3_600_000;
-
-    // Compare epoch millis, not ISO strings: RTSW time tags carry no milliseconds,
-    // so they don't collate reliably against a toISOString() cutoff that does.
-    const plasma = allPlasma.filter((r) => new Date(r.timeTag).getTime() >= cutoffMs);
-    const mag = allMag.filter((r) => new Date(r.timeTag).getTime() >= cutoffMs);
-
-    // Service returns each series oldest-first, so the last element is the newest.
-    const latestPlasma = plasma.length > 0 ? plasma[plasma.length - 1] : null;
-    const latestMag = mag.length > 0 ? mag[mag.length - 1] : null;
+    const plasmaWindow = windWindow(allPlasma, 'plasma', input.window_hours, nowMs);
+    const magWindow = windWindow(allMag, 'magnetic field', input.window_hours, nowMs);
+    const { records: plasma, latest: latestPlasma } = plasmaWindow;
+    const { records: mag, latest: latestMag } = magWindow;
 
     // Feed freshness is a fact about the feed, not the window — read it from the
     // unwindowed series so an empty window can still report what upstream carries.
@@ -311,13 +337,17 @@ export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
     let btMaxInWindow: number | null = null;
     // Each mag record is a 1-minute average, so the count is measured southward
     // minutes; a gap in the feed contributes no record and so adds nothing.
+    let bzMinutesInWindow = 0;
     let bzSouthMinutesInWindow = 0;
     for (const record of mag) {
-      if (record.bzGsm !== null && (bzMinInWindow === null || record.bzGsm < bzMinInWindow)) {
-        bzMinInWindow = record.bzGsm;
-        bzMinTimeTag = record.timeTag;
+      if (record.bzGsm !== null) {
+        bzMinutesInWindow++;
+        if (record.bzGsm < 0) bzSouthMinutesInWindow++;
+        if (bzMinInWindow === null || record.bzGsm < bzMinInWindow) {
+          bzMinInWindow = record.bzGsm;
+          bzMinTimeTag = record.timeTag;
+        }
       }
-      if (record.bzGsm !== null && record.bzGsm < 0) bzSouthMinutesInWindow++;
       if (record.bt !== null && (btMaxInWindow === null || record.bt > btMaxInWindow)) {
         btMaxInWindow = record.bt;
       }
@@ -359,6 +389,8 @@ export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
     ].filter((n): n is string => n !== null);
 
     const notices = [
+      plasmaWindow.notice,
+      magWindow.notice,
       emptyWindowNotice('plasma', plasma.length, latestFeedPlasmaTime),
       emptyWindowNotice('magnetic field', mag.length, latestFeedMagTime),
       reducedSeries.length > 0
@@ -420,6 +452,8 @@ export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
           }
         : null,
       bzStatus,
+      plasmaWindowStart: plasmaWindow.start,
+      magWindowStart: magWindow.start,
       // A summary empties the arrays but must not blind the caller to what existed.
       plasmaCount: summary ? plasma.length : plasmaReduction.emitted.length,
       magCount: summary ? mag.length : magReduction.emitted.length,
@@ -428,6 +462,7 @@ export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
       feedStalenessHours,
       bzMinInWindow,
       bzMinTimeTag,
+      bzMinutesInWindow,
       bzSouthMinutesInWindow,
       speedMaxInWindow,
       speedMaxTimeTag,
@@ -442,6 +477,10 @@ export const getSolarWind = tool('noaa_spaceweather_get_solar_wind', {
     lines.push('## Solar Wind');
     if (source) lines.push(`**Source:** ${escapeMarkdownInline(source)}`);
     lines.push(`**Bz Status:** ${result.bzStatus}`);
+    lines.push(
+      `**Plasma window start:** ${result.plasmaWindowStart ? escapeMarkdownInline(result.plasmaWindowStart) : 'N/A'} | **Mag window start:** ${result.magWindowStart ? escapeMarkdownInline(result.magWindowStart) : 'N/A'}`,
+    );
+    lines.push(`**Measured Bz in window:** ${result.bzMinutesInWindow} min`);
     lines.push(
       `**Minimum Bz in window:** ${
         result.bzMinInWindow != null && result.bzMinTimeTag != null

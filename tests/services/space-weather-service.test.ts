@@ -73,6 +73,132 @@ function warningsOf(ctx: unknown): LoggedCall[] {
   );
 }
 
+describe('SWPC product structure (#71)', () => {
+  beforeEach(() => {
+    vi.resetAllMocks();
+  });
+
+  const time_tag = '2026-12-15T00:00:00Z';
+  const region = {
+    observed_date: '2026-12-15',
+    region: 4591,
+    location: 'N18W89',
+    first_date: '2026-12-11T06:45:38',
+    area: null,
+    c_xray_events: 0,
+    m_xray_events: 0,
+    x_xray_events: 0,
+  };
+  it.each([
+    ['getAlerts', { issue_datetime: time_tag, message: '  ' }],
+    ['getAlerts', { issue_datetime: 'invalid', message: 'Warning' }],
+    ['getKpObserved', { time_tag: '2026-02-30T00:00:00' }],
+    ['getKpForecast', { time_tag, observed: '  ' }],
+    ['getSolarWindPlasma', { time_tag, active: 'true', source: 'ACE' }],
+    ['getSolarWindMag', { time_tag, active: true, source: ' ' }],
+    ['getXrayFlux', { time_tag, energy: ' ', satellite: 18 }],
+    ['getProtonFlux', { time_tag, energy: '>=10 MeV', satellite: '18' }],
+    ['getElectronFlux', { time_tag: 'invalid', energy: '>=2 MeV', satellite: 19 }],
+    ['getXrayFlares', { begin_time: time_tag, begin_class: '', satellite: 18 }],
+    ['getXrayFlares', { begin_time: time_tag, begin_class: 'C1.3' }],
+    ['getF107', { time_tag, flux: null, reporting_schedule: 'Noon' }],
+    ['getF107', { time_tag, flux: 100, reporting_schedule: '' }],
+    ['getSolarRegions', { ...region, location: undefined }],
+    ['getSolarRegions', { ...region, first_date: 'invalid' }],
+    ['getSolarRegions', { ...region, area: undefined }],
+    ['getSolarRegions', { ...region, c_xray_events: undefined }],
+    ['getSolarRegions', { ...region, m_xray_events: '0' }],
+    ['getSolarRegions', { ...region, x_xray_events: null }],
+    ['getSolarProbabilities', { date: 'not a date' }],
+  ] as const)('%s rejects structurally invalid rows %j', async (method, row) => {
+    mockFetch.mockResolvedValue(makeResponse([row]));
+    await expect(makeService()[method](createMockContext() as never)).rejects.toMatchObject({
+      data: { reason: 'feed_moved', retryable: false },
+    });
+  });
+
+  it.each([{}, { coordinates: [] }, { coordinates: [null, [1, 2], [0, 0, '0'], [1, 2, 3, 4]] }])(
+    'rejects an unusable grid %j',
+    async (body) => {
+      mockFetch.mockResolvedValue(makeResponse(body));
+      await expect(
+        makeService().getAuroraForecast(createMockContext() as never),
+      ).rejects.toMatchObject({
+        data: { reason: 'feed_moved', retryable: false },
+      });
+    },
+  );
+
+  it('rejects an array even when its first element looks like period zero', async () => {
+    mockFetch.mockResolvedValue(
+      makeResponse([{ G: { Scale: 0 }, R: { Scale: 0 }, S: { Scale: 0 } }]),
+    );
+    await expect(makeService().getNoaaScales(createMockContext() as never)).rejects.toMatchObject({
+      data: { reason: 'feed_moved', retryable: false },
+    });
+  });
+
+  it('logs the skipped count while keeping valid grid cells and sparse records', async () => {
+    const svc = makeService();
+    const ctx = createMockContext();
+    mockFetch.mockResolvedValueOnce(makeRawResponse('{"coordinates":[[1,2,NaN],null,[3,4,0]]}'));
+    expect((await svc.getAuroraForecast(ctx as never)).grid).toEqual([
+      { longitude: 3, latitude: 4, auroraPercent: 0 },
+    ]);
+    mockFetch.mockResolvedValueOnce(makeResponse([{}, null, 'bad', { time_tag, extra: 1 }]));
+    expect(await svc.getKpObserved(ctx as never)).toMatchObject([{ timeTag: time_tag, kp: null }]);
+    mockFetch.mockResolvedValueOnce(
+      makeResponse([null, { begin_time: time_tag, begin_class: 'B2', satellite: 18 }]),
+    );
+    expect(await svc.getXrayFlares(ctx as never)).toMatchObject([
+      { beginClass: 'B2', endTime: null, maxTime: null },
+    ]);
+    expect(warningsOf(ctx).map((c) => c.data)).toEqual([
+      { path: '/json/ovation_aurora_latest.json', skipped: 2 },
+      { path: '/products/noaa-planetary-k-index.json', skipped: 3 },
+      { path: '/json/goes/primary/xray-flares-7-day.json', skipped: 1 },
+    ]);
+  });
+
+  it('keeps a tombstone as the latest day without surfacing an older active region', async () => {
+    mockFetch.mockResolvedValue(
+      makeResponse([
+        { observed_date: '2026-12-15', region: 4591, location: null },
+        {
+          observed_date: '2026-12-14',
+          region: 4591,
+          location: 'N18W89',
+          first_date: '2026-12-11T06:45:38',
+          area: null,
+          c_xray_events: 0,
+          m_xray_events: 0,
+          x_xray_events: 0,
+        },
+      ]),
+    );
+    const ctx = createMockContext();
+    expect(await makeService().getSolarRegions(ctx as never)).toEqual([]);
+    expect(warningsOf(ctx)).toEqual([]);
+  });
+
+  it('accepts a zero grid and does not require measurements or known energy channels', async () => {
+    const svc = makeService();
+    const ctx = createMockContext();
+    mockFetch.mockResolvedValueOnce(makeResponse({ coordinates: [[359, 90, 0]] }));
+    expect((await svc.getAuroraForecast(ctx as never)).grid).toEqual([
+      { longitude: -1, latitude: 90, auroraPercent: 0 },
+    ]);
+    mockFetch.mockResolvedValue(makeResponse([{ time_tag, energy: 'other', satellite: 18 }]));
+    expect(await svc.getXrayFlux(ctx as never)).toEqual([]);
+    expect(await svc.getProtonFlux(ctx as never)).toEqual([]);
+    expect(await svc.getElectronFlux(ctx as never)).toEqual([]);
+    mockFetch.mockResolvedValue(makeResponse([{ time_tag, source: 'ACE', active: false }]));
+    expect(await svc.getSolarWindMag(ctx as never)).toEqual([]);
+    expect(await svc.getSolarWindPlasma(ctx as never)).toEqual([]);
+    expect(warningsOf(ctx)).toEqual([]);
+  });
+});
+
 describe('SpaceWeatherService.getAlerts', () => {
   beforeEach(() => {
     vi.resetAllMocks();
@@ -279,7 +405,7 @@ describe('SpaceWeatherService.getAlerts', () => {
     },
   ];
 
-  it('derives a Watch validity end from the last non-None predicted day', async () => {
+  it('derives a Watch validity end from the last predicted storm day', async () => {
     mockFetch.mockResolvedValue(
       makeResponse(
         DAY_LIST_CASES.map((c, i) => ({
@@ -295,6 +421,95 @@ describe('SpaceWeatherService.getAlerts', () => {
     const alerts = await svc.getAlerts(ctx as never);
 
     expect(alerts.map((a) => a.validTo)).toEqual(DAY_LIST_CASES.map((c) => c.validTo));
+    expect(alerts[3]!.predictedDays).toEqual([
+      { date: '2026-07-11', level: 'None' },
+      { date: '2026-07-12', level: 'None' },
+      { date: '2026-07-13', level: 'None' },
+    ]);
+    expect(alerts[4]!.predictedDays).toEqual([
+      { date: '2026-12-31', level: 'G1' },
+      { date: '2027-01-01', level: 'G2' },
+      { date: '2027-01-02', level: 'None' },
+    ]);
+  });
+
+  it.each([
+    [
+      'Feb 28: G4 (Severe) Feb 29: G5 (Extreme) Mar 01: g3',
+      [
+        { date: '2026-02-28', level: 'G4' },
+        { date: '2026-03-01', level: 'G3' },
+      ],
+      '2026-03-02T00:00:00Z',
+    ],
+    [
+      'Feb 28: G5 (Extreme) Feb 29: G1',
+      [{ date: '2026-02-28', level: 'G5' }],
+      '2026-03-01T00:00:00Z',
+    ],
+    [
+      'Feb 28: Mar 1: G6\nMar 02:',
+      [
+        { date: '2026-02-28', level: null },
+        { date: '2026-03-01', level: null },
+        { date: '2026-03-02', level: null },
+      ],
+      null,
+    ],
+    ['Foo 28: G1 Mar 00: G2 Mar 32: G3', [], null],
+    ['Feb 28: None\nPotential Impacts: Mar 1: G5', [{ date: '2026-02-28', level: 'None' }], null],
+    [
+      'Feb ??: G2 Mar 1: G1\n??? 02: G4\nMar 3: None',
+      [
+        { date: '2026-03-01', level: 'G1' },
+        { date: '2026-03-03', level: 'None' },
+      ],
+      '2026-03-02T00:00:00Z',
+    ],
+    [
+      'Feb 28: G0 Mar 1: G10 Mar 2: R2',
+      [
+        { date: '2026-02-28', level: null },
+        { date: '2026-03-01', level: null },
+        { date: '2026-03-02', level: null },
+      ],
+      null,
+    ],
+    ['Feb 28: None\nComment: Mar 1: G5\nMar 2: G3', [{ date: '2026-02-28', level: 'None' }], null],
+  ] as const)(
+    'keeps only resolved Watch dates and derives expiry from G1–G5 in %s',
+    async (days, predictedDays, validTo) => {
+      mockFetch.mockResolvedValue(
+        makeResponse([
+          {
+            issue_datetime: '2026-02-27 22:00:00',
+            message: `Space Weather Message Code: WATA30\nHighest Storm Level Predicted by Day:\n${days}`,
+          },
+        ]),
+      );
+      const [alert] = await makeService().getAlerts(createMockContext() as never);
+      expect(alert?.validTo).toBe(validTo);
+      expect(alert?.predictedDays).toEqual(predictedDays);
+    },
+  );
+
+  it.each([
+    'WATA20\nCANCEL WATCH: Geomagnetic storm\nHighest Storm Level Predicted by Day:',
+    'WATA20\nCancelled Level Predicted:',
+    'WATA20\nComment: Highest Storm Level Predicted by Day:',
+    'WARK04\nHighest Storm Level Predicted by Day:',
+  ])('ignores dates outside a Watch outlook in %s', async (header) => {
+    mockFetch.mockResolvedValue(
+      makeResponse([
+        {
+          issue_datetime: '2026-02-27 22:00:00',
+          message: `Space Weather Message Code: ${header}\nFeb 28: G1`,
+        },
+      ]),
+    );
+    const [alert] = await makeService().getAlerts(createMockContext() as never);
+    expect(alert?.validTo).toBeNull();
+    expect(alert?.predictedDays).toEqual([]);
   });
 
   it('never lets a derived day-list end override a stated validity label', async () => {
@@ -315,6 +530,11 @@ describe('SpaceWeatherService.getAlerts', () => {
     const alerts = await svc.getAlerts(ctx as never);
 
     expect(alerts[0]!.validTo).toBe('2026-06-07T00:00:00Z');
+    expect(alerts[0]!.predictedDays).toEqual([
+      { date: '2026-06-03', level: 'G3' },
+      { date: '2026-06-04', level: 'G1' },
+      { date: '2026-06-05', level: 'None' },
+    ]);
   });
 
   it('parses the record own serial number, never a referenced one', async () => {
@@ -842,6 +1062,41 @@ describe('SpaceWeatherService.getAlerts', () => {
       { code: 'ALTTP2', validFrom: '2026-12-12T00:35:00Z', validTo: null },
       { code: 'ALTTP4', validFrom: '2026-12-12T01:00:00Z', validTo: null },
     ]);
+    expect(alerts.map((a) => a.thresholdReachedAt)).toEqual([
+      '2026-12-12T05:23:00Z',
+      '2026-11-28T20:59:00Z',
+      '2026-11-28T01:05:00Z',
+      '2026-12-06T07:05:00Z',
+      null,
+      null,
+    ]);
+  });
+
+  it.each([
+    ['Threshold Reached: 2028 Feb 29 2359 UTC\nSynoptic Period: 2100-2401', '2028-02-29T23:59:00Z'],
+    [
+      'Threshold Reached: 2026 Dec 31 2359 UTC\nEnd Time: 2027 Jan 1 0100 UTC',
+      '2026-12-31T23:59:00Z',
+    ],
+    ['Threshold Reached: 2026 Feb 29 0100 UTC', null],
+    ['Threshold Reached: 2026 Apr 31 0100 UTC', null],
+    ['Threshold Reached: 2026 Foo 01 0100 UTC', null],
+    ['Threshold Reached: 2026 Jan 1 2400 UTC', null],
+    ['Threshold Reached: 2026 Jan 1 2360 UTC', null],
+    ['Threshold Reached: 2026 Jan 1 2100 PST', null],
+    ['Threshold Reached:\n2026 Jan 1 2100 UTC', null],
+    ['Comment: Threshold Reached: 2026 Jan 1 2100 UTC', null],
+  ])('reads only a valid threshold line independent of expiry in %s', async (body, expected) => {
+    mockFetch.mockResolvedValue(
+      makeResponse([
+        {
+          issue_datetime: '2027-01-01 00:01:00',
+          message: `Space Weather Message Code: ALTXMF\n${body}`,
+        },
+      ]),
+    );
+    const [alert] = await makeService().getAlerts(createMockContext() as never);
+    expect(alert?.thresholdReachedAt).toBe(expected);
   });
 
   const SYNOPTIC_PERIOD_CASES: {
@@ -1145,6 +1400,10 @@ describe('SpaceWeatherService.getSolarRegions', () => {
       {
         observed_date: '2026-06-04',
         region: 4462,
+        first_date: '2026-06-04T00:00:00',
+        c_xray_events: 0,
+        m_xray_events: 0,
+        x_xray_events: 0,
         latitude: 17, // numeric — should become "N17"
         longitude: 47, // numeric longitude (not used in output directly)
         location: 'N17E47',
@@ -1160,6 +1419,10 @@ describe('SpaceWeatherService.getSolarRegions', () => {
       {
         observed_date: '2026-06-04',
         region: 4461,
+        first_date: '2026-06-04T00:00:00',
+        c_xray_events: 0,
+        m_xray_events: 0,
+        x_xray_events: 0,
         latitude: -12, // southern hemisphere — should become "S12"
         longitude: 100,
         location: 'S12W100',
@@ -2117,6 +2380,14 @@ describe('SpaceWeatherService Kp feeds (timeTag normalization #13)', () => {
     ['an unparseable string', '"n/a"'],
     ['an empty string', '""'],
     ['the -9999 fill', '-9999'],
+    ['a numeric prefix', '"5junk"'],
+    ['negative', '-1'],
+    ['over the maximum', '99'],
+    ['an out-of-range exponent', '"1e1"'],
+    ['a non-decimal string', '"0x2"'],
+    ['a bare Infinity', 'Infinity'],
+    ['blank', '"   "'],
+    ['an array', '[2]'],
   ];
   /** One raw feed row as JSON text, so a bare NaN token survives to fetchFeed's repair. */
   const kpRow = (key: 'Kp' | 'kp', json: string | undefined, rest: string): string =>
@@ -2159,6 +2430,23 @@ describe('SpaceWeatherService Kp feeds (timeTag normalization #13)', () => {
       ]);
     },
   );
+
+  it.each([
+    [0, 0, 0],
+    ['4.67', 4.67, 1],
+    [8.67, 8.67, 4],
+    ['9', 9, 5],
+    [' 1e-1 ', 0.1, 0],
+  ] as const)('keeps valid Kp %j on both series', async (value, kp, gScale) => {
+    const time_tag = '2026-12-15T00:00:00Z';
+    mockFetch.mockResolvedValue(
+      makeResponse([{ time_tag, Kp: value, kp: value, observed: 'estimated' }]),
+    );
+    expect(await makeService().getKpObserved(createMockContext() as never)).toMatchObject([
+      { kp, gScale },
+    ]);
+    expect(await makeService().getKpForecast(createMockContext() as never)).toMatchObject([{ kp }]);
+  });
 
   it('reads a measured Kp 0 and a numeric-string Kp as values (#55)', async () => {
     mockFetch.mockResolvedValue(
@@ -2218,6 +2506,51 @@ describe('SpaceWeatherService User-Agent (#15)', () => {
 describe('SpaceWeatherService.getSolarProbabilities (#16)', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-15T03:35:00Z') });
+    return () => {
+      vi.useRealTimers();
+    };
+  });
+
+  it('selects the newest completed UTC date in an unordered archive (#82)', async () => {
+    mockFetch.mockResolvedValue(
+      makeResponse([
+        { date: '2026-12-16', m_class_1_day: 90 },
+        { date: '2026-12-15T00:00:00', m_class_1_day: 80 },
+        { date: '2026-12-10', m_class_1_day: 20 },
+        { date: '2026-12-14 23:59:59', m_class_1_day: 5, m_class_2_day: 10, m_class_3_day: 10 },
+        { date: '2026-12-12', m_class_1_day: 15 },
+      ]),
+    );
+    const { probabilities } = await makeService().getSolarProbabilities(
+      createMockContext() as never,
+    );
+    expect(probabilities).toMatchObject([
+      { date: '2026-12-15T00:00:00.000Z', mClassProbability: 5 },
+      { date: '2026-12-16T00:00:00.000Z', mClassProbability: 10 },
+      { date: '2026-12-17T00:00:00.000Z', mClassProbability: 10 },
+    ]);
+  });
+
+  it.each([
+    { flag: 'green', expected: 'green' },
+    { flag: 'In Progress', expected: 'In Progress' },
+    { flag: 'unknown *status*', expected: 'unknown *status*' },
+    { flag: undefined, expected: null },
+    { flag: null, expected: null },
+    { flag: 42, expected: null },
+    { flag: '  ', expected: null },
+  ])('takes PCAF $flag only from the selected row (#79)', async ({ flag, expected }) => {
+    mockFetch.mockResolvedValue(
+      makeResponse([
+        { date: '2026-12-15', polar_cap_absorption: 'red' },
+        { date: '2026-12-14', polar_cap_absorption: flag },
+        { date: '2026-12-13', polar_cap_absorption: 'yellow' },
+      ]),
+    );
+    const result = await makeService().getSolarProbabilities(createMockContext() as never);
+    expect(result).toMatchObject({ polarCapAbsorption: expected });
+    expect(mockFetch).toHaveBeenCalledTimes(1);
   });
 
   it('expands the latest entry into a 3-day outlook with date-neutral aliases mirroring the *1Day fields', async () => {
@@ -2237,7 +2570,7 @@ describe('SpaceWeatherService.getSolarProbabilities (#16)', () => {
         '10mev_protons_2_day': 4,
         '10mev_protons_3_day': 3,
       },
-      // Older archive entry — must be ignored; only index 0 drives the outlook.
+      // An older archive entry does not contribute to the outlook.
       {
         date: '2026-06-03T00:00:00',
         c_class_1_day: 1,
@@ -2250,7 +2583,7 @@ describe('SpaceWeatherService.getSolarProbabilities (#16)', () => {
 
     const svc = makeService();
     const ctx = createMockContext();
-    const probs = await svc.getSolarProbabilities(ctx as never);
+    const { probabilities: probs } = await svc.getSolarProbabilities(ctx as never);
 
     expect(probs).toHaveLength(3);
 
@@ -2265,7 +2598,7 @@ describe('SpaceWeatherService.getSolarProbabilities (#16)', () => {
       expect(typeof p.protons1Day).toBe('number');
     }
 
-    // Day 0 pulls the _1_day columns, day 1 the _2_day, day 2 the _3_day.
+    // The three columns stay in forecast order.
     expect(probs[0]!.cClassProbability).toBe(99);
     expect(probs[0]!.protonEventProbability).toBe(5);
     expect(probs[1]!.cClassProbability).toBe(80);
@@ -2273,8 +2606,8 @@ describe('SpaceWeatherService.getSolarProbabilities (#16)', () => {
     expect(probs[2]!.cClassProbability).toBe(70);
     expect(probs[2]!.protonEventProbability).toBe(3);
 
-    // Dates advance one day per record; day 0 is the base date.
-    expect(probs[0]!.date).toBe('2026-06-04T00:00:00.000Z');
+    // A stale forecast stays tied to the archive row's date.
+    expect(probs[0]!.date).toBe('2026-06-05T00:00:00.000Z');
     expect(new Date(probs[1]!.date).getTime() - new Date(probs[0]!.date).getTime()).toBe(
       86_400_000,
     );
@@ -2301,7 +2634,9 @@ describe('SpaceWeatherService.getSolarProbabilities (#16)', () => {
       ]),
     );
 
-    const probs = await makeService().getSolarProbabilities(createMockContext() as never);
+    const { probabilities: probs } = await makeService().getSolarProbabilities(
+      createMockContext() as never,
+    );
 
     const unpublished = {
       cClass1Day: null,
@@ -2315,7 +2650,7 @@ describe('SpaceWeatherService.getSolarProbabilities (#16)', () => {
     };
     expect(probs).toEqual([
       {
-        date: '2026-11-29T00:00:00.000Z',
+        date: '2026-11-30T00:00:00.000Z',
         cClass1Day: null,
         cClassProbability: null,
         mClass1Day: 5,
@@ -2325,8 +2660,8 @@ describe('SpaceWeatherService.getSolarProbabilities (#16)', () => {
         protons1Day: 1,
         protonEventProbability: 1,
       },
-      { date: '2026-11-30T00:00:00.000Z', ...unpublished },
       { date: '2026-12-01T00:00:00.000Z', ...unpublished },
+      { date: '2026-12-02T00:00:00.000Z', ...unpublished },
     ]);
   });
 });
@@ -2339,6 +2674,10 @@ describe('SpaceWeatherService.getSolarProbabilities (#16)', () => {
 describe('SpaceWeatherService.getSolarProbabilities DST safety (#22)', () => {
   beforeEach(() => {
     vi.resetAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-12-15T00:00:00Z') });
+    return () => {
+      vi.useRealTimers();
+    };
   });
 
   /** Minimal feed row — only `date` and the day-one columns matter to these cases. */
@@ -2364,8 +2703,10 @@ describe('SpaceWeatherService.getSolarProbabilities DST safety (#22)', () => {
 
   async function datesFor(feedDate: string): Promise<string[]> {
     mockFetch.mockResolvedValue(makeResponse(makeProbsFeed(feedDate)));
-    const probs = await makeService().getSolarProbabilities(createMockContext() as never);
-    return probs.map((p) => p.date);
+    const { probabilities } = await makeService().getSolarProbabilities(
+      createMockContext() as never,
+    );
+    return probabilities.map((p) => p.date);
   }
 
   it('runs in a DST-observing zone, pinned in vitest.config.ts', () => {
@@ -2376,7 +2717,7 @@ describe('SpaceWeatherService.getSolarProbabilities DST safety (#22)', () => {
 
   it('emits three midnight-UTC days across a spring-forward transition in a DST-observing zone', async () => {
     // 2026-03-08 is the US spring-forward date; the 3-day window spans it.
-    expect(await datesFor('2026-03-07T00:00:00')).toEqual([
+    expect(await datesFor('2026-03-06T00:00:00')).toEqual([
       '2026-03-07T00:00:00.000Z',
       '2026-03-08T00:00:00.000Z',
       '2026-03-09T00:00:00.000Z',
@@ -2385,7 +2726,7 @@ describe('SpaceWeatherService.getSolarProbabilities DST safety (#22)', () => {
 
   it('emits three midnight-UTC days across a fall-back transition in a DST-observing zone', async () => {
     // 2026-11-01 is the US fall-back date.
-    expect(await datesFor('2026-11-01T00:00:00')).toEqual([
+    expect(await datesFor('2026-10-31T00:00:00')).toEqual([
       '2026-11-01T00:00:00.000Z',
       '2026-11-02T00:00:00.000Z',
       '2026-11-03T00:00:00.000Z',
